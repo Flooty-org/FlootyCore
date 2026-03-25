@@ -1,0 +1,637 @@
+module FlootyCore
+
+using Dates
+using UUIDs
+using JSON3
+
+using FlootyAbstract
+using FlootyAbstract: create_message, content, AbstractFlootyError, AbstractMessage, provider, list_provider_models, context, tools, create_agent, call_name, call_arguments, execute_tool
+
+using FlootyAgents
+using FlootySessions
+using FlootySessions: Session, SessionManager, session_tools, list_default_tools, create_session!, set_active_session!, get_active_session, list_sessions, close_session!, get_messages, add_message!, get_full_history
+
+using FlootyWebSockets
+using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInfo, ListModelsRequest, ListModelsResponse, ModelInfo, StreamChunkEvent, StreamCompleteEvent, SaveSessionsRequest, SaveSessionsResponse, SetModelRequest, SetModelResponse, DeleteMessageRequest, EditMessageRequest, GenerateNameRequest, ExecuteToolRequest, EditAndRegenerateRequest, MessageDeletedResponse, MessageEditedResponse, NameGeneratedResponse, ToolExecutedResponse, EditAndRegenerateResponse, ToolCallEvent, MessageItem
+
+using FlootyBase
+using HTTP
+using JSON3
+
+export ServerConfig, run_server
+export CoreProtocolHandler, CoreModel
+
+struct ServerConfig
+    host::String
+    port::Int
+    function ServerConfig(; host="0.0.0.0", port=8081)
+        new(host, port)
+    end
+end
+
+# ═══════════════════════════════════════════════════════════════════════
+# Core Model - Holds server state like TuiModel
+# ═══════════════════════════════════════════════════════════════════════
+mutable struct CoreModel
+    manager::SessionManager
+    active_server::Union{WebSocketServer, Nothing}
+    
+    function CoreModel()
+        new(SessionManager(), nothing)
+    end
+end
+
+# Global model instance (like TUI's model)
+const CORE_MODEL = Ref{Union{CoreModel, Nothing}}(nothing)
+
+function get_model()::CoreModel
+    if CORE_MODEL[] === nothing
+        CORE_MODEL[] = CoreModel()
+    end
+    return CORE_MODEL[]
+end
+
+mutable struct CoreProtocolHandler <: FlootyAbstract.AbstractServerProtocol
+    current_connection::Union{FlootyWebSockets.WebSocketConnection, Nothing}
+    
+    function CoreProtocolHandler()
+        new(nothing)
+    end
+end
+
+function _dispatch_request(handler::CoreProtocolHandler, msg::FlootyAbstract.AbstractClientRequest)
+    model = get_model()
+    
+    if msg isa IdentifyRequest
+        return handle_identify(handler, msg)
+    elseif msg isa CreateSessionRequest
+        return handle_create_session(handler, msg, model)
+    elseif msg isa ListSessionsRequest
+        return handle_list_sessions(handler, msg, model)
+    elseif msg isa SwitchSessionRequest
+        return handle_switch_session(handler, msg, model)
+    elseif msg isa CloseSessionRequest
+        return handle_close_session(handler, msg, model)
+    elseif msg isa SendMessageRequest
+        return handle_send_message(handler, msg, model)
+    elseif msg isa GetMessagesRequest
+        return handle_get_messages(handler, msg, model)
+    elseif msg isa InterruptRequest
+        return handle_interrupt(handler, msg)
+    elseif msg isa PingRequest
+        return handle_ping(handler, msg)
+    elseif msg isa ListModelsRequest
+        return handle_list_models(handler, msg)
+    elseif msg isa SaveSessionsRequest
+        return handle_save_sessions(handler, msg, model)
+    elseif msg isa SetModelRequest
+        return handle_set_model(handler, msg, model)
+    elseif msg isa DeleteMessageRequest
+        return handle_delete_message(handler, msg, model)
+    elseif msg isa EditMessageRequest
+        return handle_edit_message(handler, msg, model)
+    elseif msg isa GenerateNameRequest
+        return handle_generate_name(handler, msg, model)
+    elseif msg isa ExecuteToolRequest
+        return handle_execute_tool(handler, msg, model)
+    elseif msg isa EditAndRegenerateRequest
+        return handle_edit_and_regenerate(handler, msg, model)
+    else
+        return ErrorResponse("error", "unknown_type", "Unknown request type: $(typeof(msg))", now())
+    end
+end
+
+function logged_handle_request(dispatch_fn, handler::CoreProtocolHandler, msg::FlootyAbstract.AbstractClientRequest)
+    @info "Handling request" type=typeof(msg) connection_id=handler.current_connection !== nothing ? handler.current_connection.id : "none"
+    try
+        response = dispatch_fn(handler, msg)
+        @info "Request handled" response_type=typeof(response)
+        return response
+    catch e
+        @error "Request handling failed" error=e msg_type=typeof(msg)
+        return ErrorResponse("error", "internal_error", "Internal error: $e", now())
+    end
+end
+
+function FlootyAbstract.handle_client_request(handler::CoreProtocolHandler, msg::FlootyAbstract.AbstractClientRequest)
+    logged_handle_request(_dispatch_request, handler, msg)
+end
+
+function handle_identify(handler::CoreProtocolHandler, req::IdentifyRequest)
+    return WelcomeResponse("welcome", string(uuid4()), "0.1.0", now())
+end
+
+function handle_create_session(handler::CoreProtocolHandler, req::CreateSessionRequest, model::CoreModel)
+    # Use default model if not specified
+    model_name = isempty(req.model) ? "nemotron-3-nano:30b-cloud" : req.model
+    
+    # Create provider instance for tool conversion
+    prov = FlootyAbstract.create_provider_instance(:ollama)
+    
+    # Convert FlootySessions.Tool to OllamaTool with error handling
+    session_tools = list_default_tools()
+    ollama_tools = try
+        [FlootyAbstract.build_tool(t, prov) for t in session_tools]
+    catch e
+        @warn "Failed to build tools, continuing without tools" error=e
+        []
+    end
+    
+    agent = create_agent("Assistant", :ollama; model=model_name, tools=ollama_tools)
+    session = create_session!(model.manager, req.name; root_agent=agent)
+    set_active_session!(model.manager, session.id)
+    
+    # Store the model name in session
+    session.metadata["model"] = model_name
+    session.metadata["provider"] = req.provider
+    
+    return SessionCreatedResponse(
+        "session_created",
+        string(session.id),
+        session.name,
+        req.provider,
+        model_name,
+        string(session.created_at),
+        now()
+    )
+end
+
+function handle_list_sessions(handler::CoreProtocolHandler, req::ListSessionsRequest, model::CoreModel)
+    sessions = list_sessions(model.manager)
+    active_id = model.manager.active_session_id
+    
+    session_infos = map(sessions) do s
+        msg_count = s.root_agent !== nothing ? length(get_messages(s.root_agent.context)) : 0
+        provider = get(s.metadata, "provider", "ollama")
+        model_name = get(s.metadata, "model", "")
+        SessionInfo(string(s.id), s.name, provider, model_name, string(s.created_at), msg_count)
+    end
+    return SessionsListResponse("sessions_list", session_infos, 
+        active_id === nothing ? "" : string(active_id), now())
+end
+
+function handle_switch_session(handler::CoreProtocolHandler, req::SwitchSessionRequest, model::CoreModel)
+    try
+        id = UUID(req.session_id)
+        if set_active_session!(model.manager, id)
+            return SessionSwitchedResponse("session_switched", req.session_id, now())
+        else
+            return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
+        end
+    catch e
+        return ErrorResponse("error", "invalid_id", "Invalid session ID: $(e)", now())
+    end
+end
+
+function handle_close_session(handler::CoreProtocolHandler, req::CloseSessionRequest, model::CoreModel)
+    try
+        id = UUID(req.session_id)
+        close_session!(model.manager, id)
+        return SessionClosedResponse("session_closed", req.session_id, now())
+    catch e
+        return ErrorResponse("error", "close_failed", "Failed to close session: $(e)", now())
+    end
+end
+
+function handle_send_message(handler::CoreProtocolHandler, req::SendMessageRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "no_session", "No active session", now())
+    end
+    
+    agent = FlootySessions.get_active_agent(session)
+    if agent === nothing
+        return ErrorResponse("error", "no_agent", "Session has no agent", now())
+    end
+    
+    # Add user message via FlootyAgents chat
+    # Use auto_tools=false to allow client to control tool execution
+    result = try
+        FlootyAbstract.chat(agent, req.content; stream=false, auto_tools=false)
+    catch e
+        # Add error as a tool message to agent's context (shows in red in TUI)
+        error_msg = "Error: $(sprint(showerror, e))"
+        prov = provider(agent)
+        error_tool_msg = create_message(prov, "tool", error_msg)
+        FlootyAbstract.add_message!(agent.context, error_tool_msg)
+        nothing
+    end
+
+    # Only trigger streaming if we got a valid result
+    if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
+        conn = first(values(model.active_server.connections))
+        @async _stream_response(conn, session, agent, model)
+    end
+    
+    return MessageAckResponse("message_ack", string(session.id), now())
+end
+
+function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::Session, agent, model::CoreModel)
+    try
+        # Check last message for tool calls
+        messages = get_messages(agent.context)
+        @info "_stream_response called" message_count=length(messages)
+        if isempty(messages)
+            @info "_stream_response: no messages, returning"
+            return
+        end
+
+        last_msg = last(messages)
+        @info "_stream_response: last message" role=role(last_msg) content_len=length(content(last_msg)) msg_type=typeof(last_msg)
+
+        msg_tool_calls = tool_calls(last_msg)
+        @info "_stream_response: tool_calls" has_tool_calls=(msg_tool_calls !== nothing) tool_calls_count=(msg_tool_calls === nothing ? 0 : length(msg_tool_calls))
+
+        if msg_tool_calls !== nothing && !isempty(msg_tool_calls)
+            @info "_stream_response: tool calls detected, sending ToolCallEvent"
+            # Tool call detected - pause and ask client for confirmation
+            tc = first(msg_tool_calls)
+            tool_call_id = string(uuid4())
+            tool_name = call_name(tc)
+            args = call_arguments(tc)
+
+            # Format tool call for display (like tui.jl: $ tool_name args)
+            args_str = join(["$k=$v" for (k, v) in args], " ")
+            tool_display = "\$ $tool_name $args_str"
+
+            # Add tool call to agent's context so it appears in message list
+            prov = provider(agent)
+            tool_msg = create_message(prov, "tool", tool_display)
+            FlootyAbstract.add_message!(agent.context, tool_msg)
+
+            # Store pending tool call in session metadata
+            session.metadata["pending_tool_call"] = Dict(
+                "tool_call_id" => tool_call_id,
+                "tool_name" => tool_name,
+                "arguments" => args,
+                "agent" => agent,
+                "display" => tool_display
+            )
+
+            # Send ToolCallEvent to client for confirmation
+            tool_event = ToolCallEvent("tool_call", string(session.id), tool_call_id, tool_name, args, now())
+            FlootyAbstract.send_message(conn, tool_event)
+            @info "_stream_response: ToolCallEvent sent, returning"
+            return
+        end
+
+        @info "_stream_response: no tool calls, streaming content"
+        # No tool calls - stream the response content
+        msg_content = content(last_msg)
+        msg_content = msg_content === nothing ? "" : msg_content
+
+        FlootyAbstract.send_message(conn, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
+        FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
+        @info "_stream_response: stream events sent"
+
+    catch e
+        @error "_stream_response error" error=e
+        error_msg = "Error: $(sprint(showerror, e))"
+        # Add error to agent's context if available (shows in red in TUI)
+        if @isdefined(agent) && agent !== nothing
+            try
+                prov = provider(agent)
+                error_msg_obj = create_message(prov, "tool", error_msg)
+                FlootyAbstract.add_message!(agent.context, error_msg_obj)
+            catch
+                # Ignore errors when adding error message
+            end
+        end
+        FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
+    end
+end
+
+function handle_get_messages(handler::CoreProtocolHandler, req::GetMessagesRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "no_session", "No active session", now())
+    end
+
+    agent = FlootySessions.get_active_agent(session)
+    if agent === nothing
+        return MessagesListResponse("messages_list", req.session_id, MessageItem[], now())
+    end
+
+    messages = get_full_history(agent.context)
+    @info "handle_get_messages: $(length(messages)) messages in context"
+    msg_items = map(messages) do m
+        # Convert stored unix timestamp to DateTime
+        msg_timestamp = unix2datetime(m.timestamp)
+        msg = m.message
+        @info "  Message: role=$(role(msg)) content_len=$(length(content(msg)))"
+        MessageItem(msg, msg_timestamp, agent.model, agent.name)
+    end
+
+    return MessagesListResponse("messages_list", req.session_id, msg_items, now())
+end
+
+function handle_interrupt(handler::CoreProtocolHandler, req::InterruptRequest)
+    return InterruptedResponse("interrupted", now())
+end
+
+function handle_ping(handler::CoreProtocolHandler, req::PingRequest)
+    return PongResponse("pong", now())
+end
+
+function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest)
+    models = [
+        ModelInfo("nemotron-3-nano:30b-cloud", "ollama"),
+        ModelInfo("qwen3:4b", "ollama"),
+        ModelInfo("llama3.2:3b", "ollama")
+    ]
+    return ListModelsResponse("models_list", req.provider, models, now())
+end
+
+function handle_save_sessions(handler::CoreProtocolHandler, req::SaveSessionsRequest, model::CoreModel)
+    # Sessions are auto-saved via FlootySessions persistence
+    count = length(list_sessions(model.manager))
+    return SaveSessionsResponse("sessions_saved", count, now())
+end
+
+function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "session_not_found", "No active session", now())
+    end
+    
+    agent = FlootySessions.get_active_agent(session)
+    if agent !== nothing
+        agent.model = req.model
+    end
+    
+    return SetModelResponse("model_set", req.session_id, req.model, now())
+end
+
+function handle_delete_message(handler::CoreProtocolHandler, req::DeleteMessageRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "session_not_found", "No active session", now())
+    end
+    
+    agent = FlootySessions.get_active_agent(session)
+    if agent === nothing
+        return ErrorResponse("error", "no_agent", "Session has no agent", now())
+    end
+    
+    idx = req.message_index
+    msgs = get_messages(agent.context)
+    if idx < 1 || idx > length(msgs)
+        return ErrorResponse("error", "invalid_index", "Message index out of range: $idx", now())
+    end
+    
+    # Delete from agent context
+    deleteat!(agent.context.messages, idx)
+    
+    return MessageDeletedResponse("message_deleted", req.session_id, idx, now())
+end
+
+function handle_edit_message(handler::CoreProtocolHandler, req::EditMessageRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "session_not_found", "No active session", now())
+    end
+    
+    agent = FlootySessions.get_active_agent(session)
+    if agent === nothing
+        return ErrorResponse("error", "no_agent", "Session has no agent", now())
+    end
+    
+    idx = req.message_index
+    if idx < 1 || idx > length(agent.context.messages)
+        return ErrorResponse("error", "invalid_index", "Message index out of range: $idx", now())
+    end
+    
+    # Update message content
+    ctx_msg = agent.context.messages[idx]
+    prov = provider(agent)
+    new_msg = create_message(prov, role(ctx_msg.message), req.new_content)
+    agent.context.messages[idx] = FlootyContextManager.ContextMessage(new_msg, ctx_msg.timestamp, ctx_msg.metadata)
+    
+    return MessageEditedResponse("message_edited", req.session_id, idx, req.new_content, now())
+end
+
+function handle_generate_name(handler::CoreProtocolHandler, req::GenerateNameRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "session_not_found", "No active session", now())
+    end
+    
+    agent = FlootySessions.get_active_agent(session)
+    msgs = agent !== nothing ? get_messages(agent.context) : []
+    first_msg = isempty(msgs) ? "" : content(first(msgs))
+    name = _generate_name_from_message(first_msg)
+    session.name = name
+    
+    return NameGeneratedResponse("name_generated", req.session_id, name, now())
+end
+
+function _generate_name_from_message(msg::String)::String
+    words = split(msg)
+    isempty(words) && return "New Session"
+    name = join(words[1:min(4, length(words))], " ")
+    length(name) > 30 && (name = name[1:30] * "...")
+    return name
+end
+
+function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
+    end
+    
+    pending = get(session.metadata, "pending_tool_call", nothing)
+    if pending === nothing
+        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No pending tool call", now())
+    end
+    
+    if pending["tool_call_id"] != req.tool_call_id
+        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Tool call ID mismatch", now())
+    end
+    
+    delete!(session.metadata, "pending_tool_call")
+    
+    conn = if model.active_server !== nothing && !isempty(model.active_server.connections)
+        first(values(model.active_server.connections))
+    else
+        nothing
+    end
+    
+    agent = pending["agent"]
+    
+    if req.execute
+        tool_name = pending["tool_name"]
+        args = pending["arguments"]
+        
+        try
+            result = execute_tool(tool_name, args)
+            
+            args_str = join(["$k=$v" for (k, v) in args], " ")
+            output = result.success ? result.data : "Error: $(result.error)"
+            tool_content = "\$ $tool_name $args_str\n$output"
+            
+            prov = provider(agent)
+            tool_msg = create_message(prov, "tool", tool_content)
+            FlootyAbstract.add_message!(agent.context, tool_msg)
+            
+            @async _continue_after_tool(conn, session, agent, model)
+            
+            return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
+            
+        catch e
+            error_msg = "Tool execution failed: $e"
+            prov = provider(agent)
+            error_tool_msg = create_message(prov, "tool", error_msg)
+            FlootyAbstract.add_message!(agent.context, error_tool_msg)
+            return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, error_msg, now())
+        end
+    else
+        prov = provider(agent)
+        skip_content = "\$ $(pending["tool_name"])\n[User cancelled tool execution]"
+        
+        skip_msg = create_message(prov, "tool", skip_content)
+        FlootyAbstract.add_message!(agent.context, skip_msg)
+        
+        @async _continue_after_tool(conn, session, agent, model)
+        
+        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
+    end
+end
+
+function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
+    try
+        # Continue conversation with LLM
+        FlootyAbstract.chat(agent, ""; stream=false, auto_tools=false)
+        
+        messages = get_messages(agent.context)
+        if isempty(messages)
+            return
+        end
+        
+        last_msg = last(messages)
+        msg_content = content(last_msg)
+        msg_content = msg_content === nothing ? "" : msg_content
+        
+        if conn !== nothing
+            FlootyAbstract.send_message(conn, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
+            FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
+        end
+        
+    catch e
+        error_msg = "Error after tool: $e"
+        if conn !== nothing
+            FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
+        end
+    end
+end
+
+function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRegenerateRequest, model::CoreModel)
+    session = get_active_session(model.manager)
+    if session === nothing
+        return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
+    end
+    
+    agent = FlootySessions.get_active_agent(session)
+    if agent === nothing
+        return ErrorResponse("error", "no_agent", "Session has no agent", now())
+    end
+    
+    idx = req.message_index
+    if idx < 1 || idx > length(agent.context.messages)
+        return ErrorResponse("error", "invalid_index", "Message index out of range: $idx", now())
+    end
+    
+    # Truncate history
+    resize!(agent.context.messages, idx - 1)
+    
+    # Add edited message and regenerate
+    FlootyAbstract.chat(agent, req.new_content; stream=false, auto_tools=false)
+    
+    # Trigger streaming
+    if model.active_server !== nothing && !isempty(model.active_server.connections)
+        conn = first(values(model.active_server.connections))
+        @async _stream_response(conn, session, agent, model)
+    end
+    
+    return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
+end
+
+function run_server(; host::String="0.0.0.0", port::Int=8081)
+    println("="^60)
+    println("FlootyCore Server")
+    println("="^60)
+    println("Host: $(host)")
+    println("Port: $(port)")
+    println("PID: $(getpid())")
+    println("Started: $(now())")
+    println("="^60)
+    
+    model = get_model()
+    
+    handler = CoreProtocolHandler()
+    server = WebSocketServer(handler; host=host, port=port)
+    model.active_server = server
+    start_server!(server)
+    
+    println()
+    println("Server is running. Press Ctrl+C to stop.")
+    println()
+    
+    try
+        while server.running
+            sleep(1)
+        end
+    catch e
+        if e isa InterruptException
+            println("\nShutting down...")
+        else
+            rethrow()
+        end
+    finally
+        stop_server!(server)
+        println("Server stopped.")
+    end
+end
+
+function (@main)(ARGS)
+    if isempty(ARGS) || ARGS == [""]
+        println("FlootyCore Server")
+        println()
+        println("Usage: julia -m FlootyCore [options]")
+        println()
+        println("Options:")
+        println("  --host HOST    Bind address (default: 0.0.0.0)")
+        println("  --port PORT    Port number (default: 8081)")
+        println("  --help, -h     Show this help")
+        return
+    end
+    
+    host = "0.0.0.0"
+    port = 8081
+    
+    i = 1
+    while i <= length(ARGS)
+        if ARGS[i] == "--host" && i + 1 <= length(ARGS)
+            host = ARGS[i+1]
+            i += 2
+        elseif ARGS[i] == "--port" && i + 1 <= length(ARGS)
+            port = parse(Int, ARGS[i+1])
+            i += 2
+        elseif ARGS[i] == "--help" || ARGS[i] == "-h"
+            println("FlootyCore Server")
+            println()
+            println("Usage: julia -m FlootyCore [options]")
+            println()
+            println("Options:")
+            println("  --host HOST    Bind address (default: 0.0.0.0)")
+            println("  --port PORT    Port number (default: 8081)")
+            println("  --help, -h     Show this help")
+            return
+        else
+            i += 1
+        end
+    end
+    
+    run_server(host=host, port=port)
+end
+
+end # module FlootyCore
