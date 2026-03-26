@@ -194,36 +194,58 @@ function handle_close_session(handler::CoreProtocolHandler, req::CloseSessionReq
 end
 
 function handle_send_message(handler::CoreProtocolHandler, req::SendMessageRequest, model::CoreModel)
-    session = get_active_session(model.manager)
-    if session === nothing
-        return ErrorResponse("error", "no_session", "No active session", now())
+    # Look up session by ID from request, not active session
+    if req.session_id === nothing || isempty(req.session_id)
+        return ErrorResponse("error", "no_session_id", "No session ID provided", now())
     end
     
-    agent = FlootySessions.get_active_agent(session)
-    if agent === nothing
-        return ErrorResponse("error", "no_agent", "Session has no agent", now())
-    end
-    
-    # Add user message via FlootyAgents chat
-    # Use auto_tools=false to allow client to control tool execution
-    result = try
-        FlootyAbstract.chat(agent, req.content; stream=false, auto_tools=false)
-    catch e
-        # Add error as a tool message to agent's context (shows in red in TUI)
-        error_msg = "Error: $(sprint(showerror, e))"
-        prov = provider(agent)
-        error_tool_msg = create_message(prov, "tool", error_msg)
-        FlootyAbstract.add_message!(agent.context, error_tool_msg)
-        nothing
-    end
+    try
+        session_id = UUID(req.session_id)
+        session = lock(model.manager.lock) do
+            get(model.manager.sessions, session_id, nothing)
+        end
+        
+        if session === nothing
+            return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
+        end
+        
+        agent = FlootySessions.get_active_agent(session)
+        if agent === nothing
+            return ErrorResponse("error", "no_agent", "Session has no agent", now())
+        end
+        
+        @info "handle_send_message: Sending message to agent" content=req.content model=agent.model tools_count=length(agent.tools)
+        
+        # Add user message via FlootyAgents chat
+        # Use auto_tools=false to allow client to control tool execution
+        result = try
+            FlootyAbstract.chat(agent, req.content; stream=false, auto_tools=false)
+        catch e
+            # Add error as a tool message to agent's context (shows in red in TUI)
+            error_msg = "Error: $(sprint(showerror, e))"
+            prov = provider(agent)
+            error_tool_msg = create_message(prov, "tool", error_msg)
+            FlootyAbstract.add_message!(agent.context, error_tool_msg)
+            nothing
+        end
 
-    # Only trigger streaming if we got a valid result
-    if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
-        conn = first(values(model.active_server.connections))
-        @async _stream_response(conn, session, agent, model)
+        @info "handle_send_message: Got result from chat" result_type=typeof(result) has_result=(result !== nothing)
+        
+        if result !== nothing && hasproperty(result, :message)
+            msg = result.message
+            @info "handle_send_message: Message has tool_calls" tool_calls=(msg.tool_calls !== nothing && !isempty(msg.tool_calls)) tool_calls_count=(msg.tool_calls === nothing ? 0 : length(msg.tool_calls))
+        end
+
+        # Only trigger streaming if we got a valid result
+        if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
+            conn = first(values(model.active_server.connections))
+            @async _stream_response(conn, session, agent, model)
+        end
+        
+        return MessageAckResponse("message_ack", string(session.id), now())
+    catch e
+        return ErrorResponse("error", "invalid_session_id", "Invalid session ID: $(e)", now())
     end
-    
-    return MessageAckResponse("message_ack", string(session.id), now())
 end
 
 function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::Session, agent, model::CoreModel)
@@ -302,27 +324,40 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
 end
 
 function handle_get_messages(handler::CoreProtocolHandler, req::GetMessagesRequest, model::CoreModel)
-    session = get_active_session(model.manager)
-    if session === nothing
-        return ErrorResponse("error", "no_session", "No active session", now())
+    # Look up session by ID from request, not active session
+    if req.session_id === nothing || isempty(req.session_id)
+        return ErrorResponse("error", "no_session_id", "No session ID provided", now())
     end
+    
+    try
+        session_id = UUID(req.session_id)
+        session = lock(model.manager.lock) do
+            get(model.manager.sessions, session_id, nothing)
+        end
+        
+        if session === nothing
+            return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
+        end
 
-    agent = FlootySessions.get_active_agent(session)
-    if agent === nothing
-        return MessagesListResponse("messages_list", req.session_id, MessageItem[], now())
+        agent = FlootySessions.get_active_agent(session)
+        if agent === nothing
+            return MessagesListResponse("messages_list", req.session_id, MessageItem[], now())
+        end
+
+        messages = get_full_history(agent.context)
+        @info "handle_get_messages: $(length(messages)) messages in context for session $(req.session_id)"
+        msg_items = map(messages) do m
+            # Convert stored unix timestamp to DateTime
+            msg_timestamp = unix2datetime(m.timestamp)
+            msg = m.message
+            @info "  Message: role=$(role(msg)) content_len=$(length(content(msg)))"
+            MessageItem(msg, msg_timestamp, agent.model, agent.name)
+        end
+
+        return MessagesListResponse("messages_list", req.session_id, msg_items, now())
+    catch e
+        return ErrorResponse("error", "invalid_session_id", "Invalid session ID: $(e)", now())
     end
-
-    messages = get_full_history(agent.context)
-    @info "handle_get_messages: $(length(messages)) messages in context"
-    msg_items = map(messages) do m
-        # Convert stored unix timestamp to DateTime
-        msg_timestamp = unix2datetime(m.timestamp)
-        msg = m.message
-        @info "  Message: role=$(role(msg)) content_len=$(length(content(msg)))"
-        MessageItem(msg, msg_timestamp, agent.model, agent.name)
-    end
-
-    return MessagesListResponse("messages_list", req.session_id, msg_items, now())
 end
 
 function handle_interrupt(handler::CoreProtocolHandler, req::InterruptRequest)
@@ -334,12 +369,27 @@ function handle_ping(handler::CoreProtocolHandler, req::PingRequest)
 end
 
 function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest)
-    models = [
-        ModelInfo("nemotron-3-nano:30b-cloud", "ollama"),
-        ModelInfo("qwen3:4b", "ollama"),
-        ModelInfo("llama3.2:3b", "ollama")
-    ]
-    return ListModelsResponse("models_list", req.provider, models, now())
+    try
+        # Fetch models from Ollama using FlootyStreams
+        config = Dict{Symbol,Any}(:baseURL => "http://localhost:11434")
+        ollama_models = list_provider_models(:ollama, config)
+        
+        # Convert to ModelInfo list
+        models = map(ollama_models) do model
+            ModelInfo(model.name, "ollama")
+        end
+        
+        return ListModelsResponse("models_list", req.provider, models, now())
+    catch e
+        @error "Failed to fetch models from Ollama" error=e
+        # Return hardcoded fallback models
+        models = [
+            ModelInfo("nemotron-3-nano:30b-cloud", "ollama"),
+            ModelInfo("qwen3:4b", "ollama"),
+            ModelInfo("llama3.2:3b", "ollama")
+        ]
+        return ListModelsResponse("models_list", req.provider, models, now())
+    end
 end
 
 function handle_save_sessions(handler::CoreProtocolHandler, req::SaveSessionsRequest, model::CoreModel)
