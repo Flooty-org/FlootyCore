@@ -9,7 +9,7 @@ using FlootyAbstract: create_message, content, AbstractFlootyError, AbstractMess
 
 using FlootyAgents
 using FlootySessions
-using FlootySessions: Session, SessionManager, session_tools, list_default_tools, create_session!, set_active_session!, get_active_session, list_sessions, close_session!, get_messages, add_message!, get_full_history
+using FlootySessions: Session, SessionManager, session_tools, list_default_tools, create_session!, set_active_session!, get_active_session, get_session, list_sessions, close_session!, get_messages, add_message!, get_full_history
 
 using FlootyWebSockets
 using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInfo, ListModelsRequest, ListModelsResponse, ModelInfo, StreamChunkEvent, StreamCompleteEvent, SaveSessionsRequest, SaveSessionsResponse, SetModelRequest, SetModelResponse, DeleteMessageRequest, EditMessageRequest, GenerateNameRequest, ExecuteToolRequest, EditAndRegenerateRequest, MessageDeletedResponse, MessageEditedResponse, NameGeneratedResponse, ToolExecutedResponse, EditAndRegenerateResponse, ToolCallEvent, MessageItem
@@ -231,9 +231,20 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
 
         @info "handle_send_message: Got result from chat" result_type=typeof(result) has_result=(result !== nothing)
         
-        if result !== nothing && hasproperty(result, :message)
+        # Check if assistant message with tool_calls needs to be added to context
+        if result !== nothing && hasproperty(result, :message) && result.message !== nothing
             msg = result.message
-            @info "handle_send_message: Message has tool_calls" tool_calls=(msg.tool_calls !== nothing && !isempty(msg.tool_calls)) tool_calls_count=(msg.tool_calls === nothing ? 0 : length(msg.tool_calls))
+            msg_tool_calls = tool_calls(msg)
+            @info "handle_send_message: Message has tool_calls" tool_calls=(msg_tool_calls !== nothing && !isempty(msg_tool_calls)) tool_calls_count=(msg_tool_calls === nothing ? 0 : length(msg_tool_calls))
+            
+            # If message has tool_calls, ensure it's in the context
+            if msg_tool_calls !== nothing && !isempty(msg_tool_calls)
+                messages = get_messages(agent.context)
+                if isempty(messages) || role(last(messages)) != "assistant" || content(last(messages)) != content(msg)
+                    @info "handle_send_message: Adding assistant message with tool_calls to context"
+                    FlootyAbstract.add_message!(agent.context, msg)
+                end
+            end
         end
 
         # Only trigger streaming if we got a valid result
@@ -265,35 +276,46 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
         @info "_stream_response: tool_calls" has_tool_calls=(msg_tool_calls !== nothing) tool_calls_count=(msg_tool_calls === nothing ? 0 : length(msg_tool_calls))
 
         if msg_tool_calls !== nothing && !isempty(msg_tool_calls)
-            @info "_stream_response: tool calls detected, sending ToolCallEvent"
-            # Tool call detected - pause and ask client for confirmation
-            tc = first(msg_tool_calls)
-            tool_call_id = string(uuid4())
-            tool_name = call_name(tc)
-            args = call_arguments(tc)
-
-            # Format tool call for display (like tui.jl: $ tool_name args)
-            args_str = join(["$k=$v" for (k, v) in args], " ")
-            tool_display = "\$ $tool_name $args_str"
-
-            # Add tool call to agent's context so it appears in message list
-            prov = provider(agent)
-            tool_msg = create_message(prov, "tool", tool_display)
-            FlootyAbstract.add_message!(agent.context, tool_msg)
-
-            # Store pending tool call in session metadata
-            session.metadata["pending_tool_call"] = Dict(
-                "tool_call_id" => tool_call_id,
-                "tool_name" => tool_name,
-                "arguments" => args,
-                "agent" => agent,
-                "display" => tool_display
+            @info "_stream_response: tool calls detected, queueing $(length(msg_tool_calls)) tool calls"
+            
+            # Queue all tool calls for sequential processing
+            pending_tools = Dict{String,Any}[]
+            for tc in msg_tool_calls
+                tool_call_id = string(uuid4())
+                tool_name = call_name(tc)
+                args = call_arguments(tc)
+                
+                push!(pending_tools, Dict(
+                    "tool_call_id" => tool_call_id,
+                    "tool_name" => tool_name,
+                    "arguments" => args
+                ))
+            end
+            
+            # Store pending tools in session metadata
+            session.metadata["pending_tool_calls"] = pending_tools
+            session.metadata["current_tool_index"] = 1
+            session.metadata["agent"] = agent
+            session.metadata["streaming_session"] = session
+            
+            # Add system message only for the FIRST tool (like tui.jl)
+            first_tool = pending_tools[1]
+            _add_tool_request_message!(agent, first_tool["tool_name"], first_tool["arguments"])
+            
+            # Send first tool call event
+            first_tool_id = first_tool["tool_call_id"]
+            # Send first tool call for approval
+            first_tool = pending_tools[1]
+            tool_event = ToolCallEvent(
+                "tool_call",
+                string(session.id),
+                first_tool["tool_call_id"],
+                first_tool["tool_name"],
+                first_tool["arguments"],
+                now()
             )
-
-            # Send ToolCallEvent to client for confirmation
-            tool_event = ToolCallEvent("tool_call", string(session.id), tool_call_id, tool_name, args, now())
             FlootyAbstract.send_message(conn, tool_event)
-            @info "_stream_response: ToolCallEvent sent, returning"
+            @info "_stream_response: First ToolCallEvent sent, waiting for approval"
             return
         end
 
@@ -339,7 +361,12 @@ function handle_get_messages(handler::CoreProtocolHandler, req::GetMessagesReque
             return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
         end
 
-        agent = FlootySessions.get_active_agent(session)
+        # Use agent from session metadata (set during streaming) to ensure consistency
+        agent = get(session.metadata, "agent", nothing)
+        if agent === nothing
+            # Fallback to active agent if not in metadata
+            agent = FlootySessions.get_active_agent(session)
+        end
         if agent === nothing
             return MessagesListResponse("messages_list", req.session_id, MessageItem[], now())
         end
@@ -489,16 +516,20 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
         return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
     
-    pending = get(session.metadata, "pending_tool_call", nothing)
-    if pending === nothing
-        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No pending tool call", now())
+    pending_tools = get(session.metadata, "pending_tool_calls", nothing)
+    if pending_tools === nothing || isempty(pending_tools)
+        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No pending tool calls", now())
     end
     
-    if pending["tool_call_id"] != req.tool_call_id
+    current_idx = get(session.metadata, "current_tool_index", 1)
+    if current_idx > length(pending_tools)
+        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No more pending tool calls", now())
+    end
+    
+    current_tool = pending_tools[current_idx]
+    if current_tool["tool_call_id"] != req.tool_call_id
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Tool call ID mismatch", now())
     end
-    
-    delete!(session.metadata, "pending_tool_call")
     
     conn = if model.active_server !== nothing && !isempty(model.active_server.connections)
         first(values(model.active_server.connections))
@@ -506,11 +537,14 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
         nothing
     end
     
-    agent = pending["agent"]
+    agent = get(session.metadata, "agent", nothing)
+    if agent === nothing
+        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Agent not found", now())
+    end
     
     if req.execute
-        tool_name = pending["tool_name"]
-        args = pending["arguments"]
+        tool_name = current_tool["tool_name"]
+        args = current_tool["arguments"]
         
         try
             result = execute_tool(tool_name, args)
@@ -523,7 +557,30 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             tool_msg = create_message(prov, "tool", tool_content)
             FlootyAbstract.add_message!(agent.context, tool_msg)
             
-            @async _continue_after_tool(conn, session, agent, model)
+            # Increment index and check for more tools
+            session.metadata["current_tool_index"] = current_idx + 1
+            
+            # Send next tool call if available, otherwise continue chat
+            if current_idx + 1 <= length(pending_tools)
+                next_tool = pending_tools[current_idx + 1]
+                # Add system message for next tool (like tui.jl)
+                _add_tool_request_message!(agent, next_tool["tool_name"], next_tool["arguments"])
+                if conn !== nothing
+                    tool_event = ToolCallEvent(
+                        "tool_call",
+                        string(session.id),
+                        next_tool["tool_call_id"],
+                        next_tool["tool_name"],
+                        next_tool["arguments"],
+                        now()
+                    )
+                    FlootyAbstract.send_message(conn, tool_event)
+                    @info "handle_execute_tool: Sent next tool call $(next_tool["tool_name"])"
+                end
+            else
+                # All tools done, continue chat (wait for completion before returning)
+                _continue_after_tool(conn, session, agent, model)
+            end
             
             return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
             
@@ -532,26 +589,169 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             prov = provider(agent)
             error_tool_msg = create_message(prov, "tool", error_msg)
             FlootyAbstract.add_message!(agent.context, error_tool_msg)
+            
+            # Still increment index and continue with next tool
+            session.metadata["current_tool_index"] = current_idx + 1
+            
+            if current_idx + 1 <= length(pending_tools)
+                next_tool = pending_tools[current_idx + 1]
+                if conn !== nothing
+                    tool_event = ToolCallEvent(
+                        "tool_call",
+                        string(session.id),
+                        next_tool["tool_call_id"],
+                        next_tool["tool_name"],
+                        next_tool["arguments"],
+                        now()
+                    )
+                    FlootyAbstract.send_message(conn, tool_event)
+                end
+            else
+                _continue_after_tool(conn, session, agent, model)
+            end
+            
             return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, error_msg, now())
         end
     else
+        # User denied tool execution
         prov = provider(agent)
-        skip_content = "\$ $(pending["tool_name"])\n[User cancelled tool execution]"
+        skip_content = "\$ $(current_tool["tool_name"])\n[User cancelled tool execution]"
         
         skip_msg = create_message(prov, "tool", skip_content)
         FlootyAbstract.add_message!(agent.context, skip_msg)
         
-        @async _continue_after_tool(conn, session, agent, model)
+        # Increment index and check for more tools
+        session.metadata["current_tool_index"] = current_idx + 1
+        
+        if current_idx + 1 <= length(pending_tools)
+            next_tool = pending_tools[current_idx + 1]
+            # Add system message for next tool (like tui.jl)
+            _add_tool_request_message!(agent, next_tool["tool_name"], next_tool["arguments"])
+            if conn !== nothing
+                tool_event = ToolCallEvent(
+                    "tool_call",
+                    string(session.id),
+                    next_tool["tool_call_id"],
+                    next_tool["tool_name"],
+                    next_tool["arguments"],
+                    now()
+                )
+                FlootyAbstract.send_message(conn, tool_event)
+                @info "handle_execute_tool: Sent next tool call after denial $(next_tool["tool_name"])"
+            end
+        else
+            @async _continue_after_tool(conn, session, agent, model)
+        end
         
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
     end
 end
 
+# Helper function to add tool request system message (like tui.jl)
+function _add_tool_request_message!(agent, tool_name, args)
+    prov = provider(agent)
+    if tool_name in ["write", "edit"] && haskey(args, "path")
+        # Special format for write/edit tools
+        path = args["path"]
+        new_content = get(args, "content", "")
+        old_content = ""
+        if isfile(path)
+            try
+                old_content = read(path, String)
+            catch
+                old_content = ""
+            end
+        end
+        old_lines = isempty(old_content) ? 0 : countlines(IOBuffer(old_content))
+        new_lines = isempty(new_content) ? 0 : countlines(IOBuffer(new_content))
+        if isempty(old_content)
+            change_summary = "(new file: $new_lines lines)"
+        else
+            diff_lines = new_lines - old_lines
+            if diff_lines > 0
+                change_summary = "(+$(diff_lines) lines)"
+            elseif diff_lines < 0
+                change_summary = "($diff_lines lines)"
+            else
+                change_summary = "(modified)"
+            end
+        end
+        tool_request_msg = """🔧 Write: $path $change_summary
+   
+   Press 'y' to allow | 'n' to deny | 'r' to remember | F7:diff"""
+    else
+        # Standard tool format
+        args_str = isempty(args) ? "" : join(["$k=$v" for (k, v) in args], " ")
+        cmd_str = isempty(args_str) ? "no arguments" : args_str
+        tool_request_msg = """🔧 Tool Request: $tool_name $cmd_str
+
+   Press 'y' to allow | 'n' to deny | 'r' to remember"""
+    end
+    sys_msg = create_message(prov, "system", tool_request_msg)
+    FlootyAbstract.add_message!(agent.context, sys_msg)
+end
+
 function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
     try
         # Continue conversation with LLM
-        FlootyAbstract.chat(agent, ""; stream=false, auto_tools=false)
+        # Capture the response and check for more tool calls (like tui.jl)
+        response = FlootyAbstract.chat(agent, ""; stream=false, auto_tools=false)
         
+        @info "_continue_after_tool: chat returned" response_type=typeof(response)
+        
+        # Check if response has more tool calls
+        if response !== nothing && hasproperty(response, :message) && response.message !== nothing
+            tcs = tool_calls(response.message)
+            @info "_continue_after_tool: checking for more tool calls" has_tool_calls=(tcs !== nothing && !isempty(tcs))
+            
+            if tcs !== nothing && !isempty(tcs)
+                # More tool calls detected - process them inline
+                @info "_continue_after_tool: More tool calls detected, processing..."
+                
+                # Note: FlootyAbstract.chat already added assistant message to context
+                # Do not add it again to avoid duplicates
+                
+                # Queue all tool calls but only show FIRST one (like tui.jl)
+                pending_tools = Dict{String,Any}[]
+                for tc in tcs
+                    tool_call_id = string(uuid4())
+                    tool_name = call_name(tc)
+                    args = call_arguments(tc)
+                    
+                    push!(pending_tools, Dict(
+                        "tool_call_id" => tool_call_id,
+                        "tool_name" => tool_name,
+                        "arguments" => args
+                    ))
+                end
+                
+                # Store pending tools in session metadata
+                session.metadata["pending_tool_calls"] = pending_tools
+                session.metadata["current_tool_index"] = 1
+                
+                # Add system message only for the FIRST tool (like tui.jl)
+                first_tool = pending_tools[1]
+                _add_tool_request_message!(agent, first_tool["tool_name"], first_tool["arguments"])
+                
+                # Send ToolCallEvent to client for the first tool only
+                if conn !== nothing
+                    tool_event = ToolCallEvent(
+                        "tool_call",
+                        string(session.id),
+                        first_tool["tool_call_id"],
+                        first_tool["tool_name"],
+                        first_tool["arguments"],
+                        now()
+                    )
+                    FlootyAbstract.send_message(conn, tool_event)
+                    @info "_continue_after_tool: Sent ToolCallEvent for $(first_tool["tool_name"])"
+                end
+                
+                return
+            end
+        end
+        
+        # No more tool calls - send the response to client
         messages = get_messages(agent.context)
         if isempty(messages)
             return
@@ -567,6 +767,7 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
         end
         
     catch e
+        @error "_continue_after_tool error" error=e
         error_msg = "Error after tool: $e"
         if conn !== nothing
             FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
