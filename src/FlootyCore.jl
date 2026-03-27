@@ -311,7 +311,7 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
                 string(session.id),
                 first_tool["tool_call_id"],
                 first_tool["tool_name"],
-                first_tool["arguments"],
+                Dict{String,String}(k => string(v) for (k, v) in first_tool["arguments"]),
                 now()
             )
             FlootyAbstract.send_message(conn, tool_event)
@@ -550,7 +550,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             result = execute_tool(tool_name, args)
             
             args_str = join(["$k=$v" for (k, v) in args], " ")
-            output = result.success ? result.data : "Error: $(result.error)"
+            output = result.success ? string(result.data) : "Error: $(string(result.error))"
             tool_content = "\$ $tool_name $args_str\n$output"
             
             prov = provider(agent)
@@ -571,15 +571,16 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                         string(session.id),
                         next_tool["tool_call_id"],
                         next_tool["tool_name"],
-                        next_tool["arguments"],
+                        Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
                         now()
                     )
                     FlootyAbstract.send_message(conn, tool_event)
                     @info "handle_execute_tool: Sent next tool call $(next_tool["tool_name"])"
                 end
             else
-                # All tools done, continue chat (wait for completion before returning)
-                _continue_after_tool(conn, session, agent, model)
+                # All tools done, continue chat asynchronously
+                # Return immediately so user sees tool result, then get LLM response in background
+                @async _continue_after_tool(conn, session, agent, model)
             end
             
             return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
@@ -601,7 +602,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                         string(session.id),
                         next_tool["tool_call_id"],
                         next_tool["tool_name"],
-                        next_tool["arguments"],
+                        Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
                         now()
                     )
                     FlootyAbstract.send_message(conn, tool_event)
@@ -633,7 +634,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                     string(session.id),
                     next_tool["tool_call_id"],
                     next_tool["tool_name"],
-                    next_tool["arguments"],
+                    Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
                     now()
                 )
                 FlootyAbstract.send_message(conn, tool_event)
@@ -740,7 +741,7 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
                         string(session.id),
                         first_tool["tool_call_id"],
                         first_tool["tool_name"],
-                        first_tool["arguments"],
+                        Dict{String,String}(k => string(v) for (k, v) in first_tool["arguments"]),
                         now()
                     )
                     FlootyAbstract.send_message(conn, tool_event)
