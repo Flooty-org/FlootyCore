@@ -35,7 +35,7 @@ end
 mutable struct CoreModel
     manager::SessionManager
     active_server::Union{WebSocketServer, Nothing}
-    
+
     function CoreModel()
         new(SessionManager(), nothing)
     end
@@ -53,7 +53,7 @@ end
 
 mutable struct CoreProtocolHandler <: FlootyAbstract.AbstractServerProtocol
     current_connection::Union{FlootyWebSockets.WebSocketConnection, Nothing}
-    
+
     function CoreProtocolHandler()
         new(nothing)
     end
@@ -61,7 +61,7 @@ end
 
 function _dispatch_request(handler::CoreProtocolHandler, msg::FlootyAbstract.AbstractClientRequest)
     model = get_model()
-    
+
     if msg isa IdentifyRequest
         return handle_identify(handler, msg)
     elseif msg isa CreateSessionRequest
@@ -124,10 +124,10 @@ end
 function handle_create_session(handler::CoreProtocolHandler, req::CreateSessionRequest, model::CoreModel)
     # Use default model if not specified
     model_name = isempty(req.model) ? "nemotron-3-nano:30b-cloud" : req.model
-    
+
     # Create provider instance for tool conversion
-    prov = FlootyAbstract.create_provider_instance(:ollama)
-    
+    prov = FlootyAbstract.create_provider_instance(:ollama) # TODO hardcoded provider
+
     # Convert FlootySessions.Tool to OllamaTool with error handling
     session_tools = list_default_tools()
     ollama_tools = try
@@ -136,15 +136,15 @@ function handle_create_session(handler::CoreProtocolHandler, req::CreateSessionR
         @warn "Failed to build tools, continuing without tools" error=e
         []
     end
-    
-    agent = create_agent("Assistant", :ollama; model=model_name, tools=ollama_tools)
+
+    agent = create_agent("Assistant", :ollama; model=model_name, tools=ollama_tools) # TODO hardcoded
     session = create_session!(model.manager, req.name; root_agent=agent)
     set_active_session!(model.manager, session.id)
-    
+
     # Store the model name in session
     session.metadata["model"] = model_name
     session.metadata["provider"] = req.provider
-    
+
     return SessionCreatedResponse(
         "session_created",
         string(session.id),
@@ -159,14 +159,14 @@ end
 function handle_list_sessions(handler::CoreProtocolHandler, req::ListSessionsRequest, model::CoreModel)
     sessions = list_sessions(model.manager)
     active_id = model.manager.active_session_id
-    
+
     session_infos = map(sessions) do s
         msg_count = s.root_agent !== nothing ? length(get_messages(s.root_agent.context)) : 0
         provider = get(s.metadata, "provider", "ollama")
         model_name = get(s.metadata, "model", "")
         SessionInfo(string(s.id), s.name, provider, model_name, string(s.created_at), msg_count)
     end
-    return SessionsListResponse("sessions_list", session_infos, 
+    return SessionsListResponse("sessions_list", session_infos,
         active_id === nothing ? "" : string(active_id), now())
 end
 
@@ -198,24 +198,24 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
     if req.session_id === nothing || isempty(req.session_id)
         return ErrorResponse("error", "no_session_id", "No session ID provided", now())
     end
-    
+
     try
         session_id = UUID(req.session_id)
         session = lock(model.manager.lock) do
             get(model.manager.sessions, session_id, nothing)
         end
-        
+
         if session === nothing
             return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
         end
-        
+
         agent = FlootySessions.get_active_agent(session)
         if agent === nothing
             return ErrorResponse("error", "no_agent", "Session has no agent", now())
         end
-        
+
         @info "handle_send_message: Sending message to agent" content=req.content model=agent.model tools_count=length(agent.tools)
-        
+
         # Add user message via FlootyAgents chat
         # Use auto_tools=false to allow client to control tool execution
         result = try
@@ -230,13 +230,13 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
         end
 
         @info "handle_send_message: Got result from chat" result_type=typeof(result) has_result=(result !== nothing)
-        
+
         # Check if assistant message with tool_calls needs to be added to context
         if result !== nothing && hasproperty(result, :message) && result.message !== nothing
             msg = result.message
             msg_tool_calls = tool_calls(msg)
             @info "handle_send_message: Message has tool_calls" tool_calls=(msg_tool_calls !== nothing && !isempty(msg_tool_calls)) tool_calls_count=(msg_tool_calls === nothing ? 0 : length(msg_tool_calls))
-            
+
             # If message has tool_calls, ensure it's in the context
             if msg_tool_calls !== nothing && !isempty(msg_tool_calls)
                 messages = get_messages(agent.context)
@@ -252,7 +252,7 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
             conn = first(values(model.active_server.connections))
             @async _stream_response(conn, session, agent, model)
         end
-        
+
         return MessageAckResponse("message_ack", string(session.id), now())
     catch e
         return ErrorResponse("error", "invalid_session_id", "Invalid session ID: $(e)", now())
@@ -277,31 +277,31 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
 
         if msg_tool_calls !== nothing && !isempty(msg_tool_calls)
             @info "_stream_response: tool calls detected, queueing $(length(msg_tool_calls)) tool calls"
-            
+
             # Queue all tool calls for sequential processing
             pending_tools = Dict{String,Any}[]
             for tc in msg_tool_calls
                 tool_call_id = string(uuid4())
                 tool_name = call_name(tc)
                 args = call_arguments(tc)
-                
+
                 push!(pending_tools, Dict(
                     "tool_call_id" => tool_call_id,
                     "tool_name" => tool_name,
                     "arguments" => args
                 ))
             end
-            
+
             # Store pending tools in session metadata
             session.metadata["pending_tool_calls"] = pending_tools
             session.metadata["current_tool_index"] = 1
             session.metadata["agent"] = agent
             session.metadata["streaming_session"] = session
-            
+
             # Add system message only for the FIRST tool (like tui.jl)
             first_tool = pending_tools[1]
             _add_tool_request_message!(agent, first_tool["tool_name"], first_tool["arguments"])
-            
+
             # Send first tool call event
             first_tool_id = first_tool["tool_call_id"]
             # Send first tool call for approval
@@ -350,13 +350,13 @@ function handle_get_messages(handler::CoreProtocolHandler, req::GetMessagesReque
     if req.session_id === nothing || isempty(req.session_id)
         return ErrorResponse("error", "no_session_id", "No session ID provided", now())
     end
-    
+
     try
         session_id = UUID(req.session_id)
         session = lock(model.manager.lock) do
             get(model.manager.sessions, session_id, nothing)
         end
-        
+
         if session === nothing
             return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
         end
@@ -396,27 +396,53 @@ function handle_ping(handler::CoreProtocolHandler, req::PingRequest)
 end
 
 function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest)
-    try
-        # Fetch models from Ollama using FlootyStreams
-        config = Dict{Symbol,Any}(:baseURL => "http://localhost:11434")
-        ollama_models = list_provider_models(:ollama, config)
-        
-        # Convert to ModelInfo list
-        models = map(ollama_models) do model
-            ModelInfo(model.name, "ollama")
+    all_models = ModelInfo[]
+
+    # Define providers to query with their configs
+    providers = [
+        (:ollama, Dict{Symbol,Any}(:baseURL => "http://localhost:11434")),
+        (:openai, Dict{Symbol,Any}(:baseURL => "https://api.openai.com/v1", :apiKey => get(ENV, "OPENAI_API_KEY", ""))),
+        (:chutes, Dict{Symbol,Any}(:baseURL => "https://llm.chutes.ai", :apiKey => get(ENV, "CHUTES_API_TOKEN", ""))),
+    ]
+
+    for (provider_id, config) in providers
+        try
+            # Skip if API key required but not set
+            if provider_id in [:openai, :chutes] && isempty(get(config, :apiKey, ""))
+                @debug "Skipping $provider_id - no API key configured"
+                continue
+            end
+
+            # Fetch models from provider
+            provider_models = list_provider_models(provider_id, config)
+
+            # Convert to ModelInfo list
+            for model in provider_models
+                model_name_val = FlootyAbstract.model_name(model)
+                push!(all_models, ModelInfo(model_name_val, string(provider_id)))
+            end
+
+            @info "Fetched $(length(provider_models)) models from $provider_id"
+        catch e
+            @warn "Failed to fetch models from $provider_id" error=e
         end
-        
-        return ListModelsResponse("models_list", req.provider, models, now())
-    catch e
-        @error "Failed to fetch models from Ollama" error=e
-        # Return hardcoded fallback models
-        models = [
+    end
+
+    # If no models fetched, return hardcoded fallback
+    if isempty(all_models)
+        @warn "No models fetched from any provider, using fallbacks"
+        all_models = [
             ModelInfo("nemotron-3-nano:30b-cloud", "ollama"),
             ModelInfo("qwen3:4b", "ollama"),
-            ModelInfo("llama3.2:3b", "ollama")
+            ModelInfo("llama3.2:3b", "ollama"),
+            ModelInfo("Qwen/Qwen3-Coder-Next", "chutes"),
+            ModelInfo("moonshotai/Kimi-K2.5-TEE", "chutes"),
+            ModelInfo("gpt-4", "openai"),
+            ModelInfo("gpt-4-turbo", "openai"),
         ]
-        return ListModelsResponse("models_list", req.provider, models, now())
     end
+
+    return ListModelsResponse("models_list", "all", all_models, now())
 end
 
 function handle_save_sessions(handler::CoreProtocolHandler, req::SaveSessionsRequest, model::CoreModel)
@@ -430,13 +456,17 @@ function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, mo
     if session === nothing
         return ErrorResponse("error", "session_not_found", "No active session", now())
     end
-    
+
     agent = FlootySessions.get_active_agent(session)
     if agent !== nothing
+        # Update both model and provider
         agent.model = req.model
+        provider_id = Symbol(req.provider)
+        agent.provider = FlootyAbstract.create_provider_instance(Val(provider_id))
+        @info "Set model to $(req.model) with provider $(req.provider)"
     end
-    
-    return SetModelResponse("model_set", req.session_id, req.model, now())
+
+    return SetModelResponse("model_set", req.session_id, req.model, req.provider, now())
 end
 
 function handle_delete_message(handler::CoreProtocolHandler, req::DeleteMessageRequest, model::CoreModel)
@@ -444,21 +474,21 @@ function handle_delete_message(handler::CoreProtocolHandler, req::DeleteMessageR
     if session === nothing
         return ErrorResponse("error", "session_not_found", "No active session", now())
     end
-    
+
     agent = FlootySessions.get_active_agent(session)
     if agent === nothing
         return ErrorResponse("error", "no_agent", "Session has no agent", now())
     end
-    
+
     idx = req.message_index
     msgs = get_messages(agent.context)
     if idx < 1 || idx > length(msgs)
         return ErrorResponse("error", "invalid_index", "Message index out of range: $idx", now())
     end
-    
+
     # Delete from agent context
     deleteat!(agent.context.messages, idx)
-    
+
     return MessageDeletedResponse("message_deleted", req.session_id, idx, now())
 end
 
@@ -467,23 +497,23 @@ function handle_edit_message(handler::CoreProtocolHandler, req::EditMessageReque
     if session === nothing
         return ErrorResponse("error", "session_not_found", "No active session", now())
     end
-    
+
     agent = FlootySessions.get_active_agent(session)
     if agent === nothing
         return ErrorResponse("error", "no_agent", "Session has no agent", now())
     end
-    
+
     idx = req.message_index
     if idx < 1 || idx > length(agent.context.messages)
         return ErrorResponse("error", "invalid_index", "Message index out of range: $idx", now())
     end
-    
+
     # Update message content
     ctx_msg = agent.context.messages[idx]
     prov = provider(agent)
     new_msg = create_message(prov, role(ctx_msg.message), req.new_content)
     agent.context.messages[idx] = FlootyContextManager.ContextMessage(new_msg, ctx_msg.timestamp, ctx_msg.metadata)
-    
+
     return MessageEditedResponse("message_edited", req.session_id, idx, req.new_content, now())
 end
 
@@ -492,13 +522,13 @@ function handle_generate_name(handler::CoreProtocolHandler, req::GenerateNameReq
     if session === nothing
         return ErrorResponse("error", "session_not_found", "No active session", now())
     end
-    
+
     agent = FlootySessions.get_active_agent(session)
     msgs = agent !== nothing ? get_messages(agent.context) : []
     first_msg = isempty(msgs) ? "" : content(first(msgs))
     name = _generate_name_from_message(first_msg)
     session.name = name
-    
+
     return NameGeneratedResponse("name_generated", req.session_id, name, now())
 end
 
@@ -515,51 +545,51 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
     if session === nothing
         return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
-    
+
     pending_tools = get(session.metadata, "pending_tool_calls", nothing)
     if pending_tools === nothing || isempty(pending_tools)
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No pending tool calls", now())
     end
-    
+
     current_idx = get(session.metadata, "current_tool_index", 1)
     if current_idx > length(pending_tools)
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No more pending tool calls", now())
     end
-    
+
     current_tool = pending_tools[current_idx]
     if current_tool["tool_call_id"] != req.tool_call_id
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Tool call ID mismatch", now())
     end
-    
+
     conn = if model.active_server !== nothing && !isempty(model.active_server.connections)
         first(values(model.active_server.connections))
     else
         nothing
     end
-    
+
     agent = get(session.metadata, "agent", nothing)
     if agent === nothing
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Agent not found", now())
     end
-    
+
     if req.execute
         tool_name = current_tool["tool_name"]
         args = current_tool["arguments"]
-        
+
         try
             result = execute_tool(tool_name, args)
-            
+
             args_str = join(["$k=$v" for (k, v) in args], " ")
             output = result.success ? string(result.data) : "Error: $(string(result.error))"
             tool_content = "\$ $tool_name $args_str\n$output"
-            
+
             prov = provider(agent)
             tool_msg = create_message(prov, "tool", tool_content)
             FlootyAbstract.add_message!(agent.context, tool_msg)
-            
+
             # Increment index and check for more tools
             session.metadata["current_tool_index"] = current_idx + 1
-            
+
             # Send next tool call if available, otherwise continue chat
             if current_idx + 1 <= length(pending_tools)
                 next_tool = pending_tools[current_idx + 1]
@@ -582,18 +612,18 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                 # Return immediately so user sees tool result, then get LLM response in background
                 @async _continue_after_tool(conn, session, agent, model)
             end
-            
+
             return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
-            
+
         catch e
             error_msg = "Tool execution failed: $e"
             prov = provider(agent)
             error_tool_msg = create_message(prov, "tool", error_msg)
             FlootyAbstract.add_message!(agent.context, error_tool_msg)
-            
+
             # Still increment index and continue with next tool
             session.metadata["current_tool_index"] = current_idx + 1
-            
+
             if current_idx + 1 <= length(pending_tools)
                 next_tool = pending_tools[current_idx + 1]
                 if conn !== nothing
@@ -610,20 +640,20 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             else
                 _continue_after_tool(conn, session, agent, model)
             end
-            
+
             return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, error_msg, now())
         end
     else
         # User denied tool execution
         prov = provider(agent)
         skip_content = "\$ $(current_tool["tool_name"])\n[User cancelled tool execution]"
-        
+
         skip_msg = create_message(prov, "tool", skip_content)
         FlootyAbstract.add_message!(agent.context, skip_msg)
-        
+
         # Increment index and check for more tools
         session.metadata["current_tool_index"] = current_idx + 1
-        
+
         if current_idx + 1 <= length(pending_tools)
             next_tool = pending_tools[current_idx + 1]
             # Add system message for next tool (like tui.jl)
@@ -643,7 +673,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
         else
             @async _continue_after_tool(conn, session, agent, model)
         end
-        
+
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
     end
 end
@@ -678,7 +708,7 @@ function _add_tool_request_message!(agent, tool_name, args)
             end
         end
         tool_request_msg = """🔧 Write: $path $change_summary
-   
+
    Press 'y' to allow | 'n' to deny | 'r' to remember | F7:diff"""
     else
         # Standard tool format
@@ -697,43 +727,43 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
         # Continue conversation with LLM
         # Capture the response and check for more tool calls (like tui.jl)
         response = FlootyAbstract.chat(agent, ""; stream=false, auto_tools=false)
-        
+
         @info "_continue_after_tool: chat returned" response_type=typeof(response)
-        
+
         # Check if response has more tool calls
         if response !== nothing && hasproperty(response, :message) && response.message !== nothing
             tcs = tool_calls(response.message)
             @info "_continue_after_tool: checking for more tool calls" has_tool_calls=(tcs !== nothing && !isempty(tcs))
-            
+
             if tcs !== nothing && !isempty(tcs)
                 # More tool calls detected - process them inline
                 @info "_continue_after_tool: More tool calls detected, processing..."
-                
+
                 # Note: FlootyAbstract.chat already added assistant message to context
                 # Do not add it again to avoid duplicates
-                
+
                 # Queue all tool calls but only show FIRST one (like tui.jl)
                 pending_tools = Dict{String,Any}[]
                 for tc in tcs
                     tool_call_id = string(uuid4())
                     tool_name = call_name(tc)
                     args = call_arguments(tc)
-                    
+
                     push!(pending_tools, Dict(
                         "tool_call_id" => tool_call_id,
                         "tool_name" => tool_name,
                         "arguments" => args
                     ))
                 end
-                
+
                 # Store pending tools in session metadata
                 session.metadata["pending_tool_calls"] = pending_tools
                 session.metadata["current_tool_index"] = 1
-                
+
                 # Add system message only for the FIRST tool (like tui.jl)
                 first_tool = pending_tools[1]
                 _add_tool_request_message!(agent, first_tool["tool_name"], first_tool["arguments"])
-                
+
                 # Send ToolCallEvent to client for the first tool only
                 if conn !== nothing
                     tool_event = ToolCallEvent(
@@ -747,26 +777,26 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
                     FlootyAbstract.send_message(conn, tool_event)
                     @info "_continue_after_tool: Sent ToolCallEvent for $(first_tool["tool_name"])"
                 end
-                
+
                 return
             end
         end
-        
+
         # No more tool calls - send the response to client
         messages = get_messages(agent.context)
         if isempty(messages)
             return
         end
-        
+
         last_msg = last(messages)
         msg_content = content(last_msg)
         msg_content = msg_content === nothing ? "" : msg_content
-        
+
         if conn !== nothing
             FlootyAbstract.send_message(conn, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
             FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
         end
-        
+
     catch e
         @error "_continue_after_tool error" error=e
         error_msg = "Error after tool: $e"
@@ -781,29 +811,29 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
     if session === nothing
         return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
-    
+
     agent = FlootySessions.get_active_agent(session)
     if agent === nothing
         return ErrorResponse("error", "no_agent", "Session has no agent", now())
     end
-    
+
     idx = req.message_index
     if idx < 1 || idx > length(agent.context.messages)
         return ErrorResponse("error", "invalid_index", "Message index out of range: $idx", now())
     end
-    
+
     # Truncate history
     resize!(agent.context.messages, idx - 1)
-    
+
     # Add edited message and regenerate
     FlootyAbstract.chat(agent, req.new_content; stream=false, auto_tools=false)
-    
+
     # Trigger streaming
     if model.active_server !== nothing && !isempty(model.active_server.connections)
         conn = first(values(model.active_server.connections))
         @async _stream_response(conn, session, agent, model)
     end
-    
+
     return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
 end
 
@@ -816,18 +846,18 @@ function run_server(; host::String="0.0.0.0", port::Int=8081)
     println("PID: $(getpid())")
     println("Started: $(now())")
     println("="^60)
-    
+
     model = get_model()
-    
+
     handler = CoreProtocolHandler()
     server = WebSocketServer(handler; host=host, port=port)
     model.active_server = server
     start_server!(server)
-    
+
     println()
     println("Server is running. Press Ctrl+C to stop.")
     println()
-    
+
     try
         while server.running
             sleep(1)
@@ -856,10 +886,10 @@ function (@main)(ARGS)
         println("  --help, -h     Show this help")
         return
     end
-    
+
     host = "0.0.0.0"
     port = 8081
-    
+
     i = 1
     while i <= length(ARGS)
         if ARGS[i] == "--host" && i + 1 <= length(ARGS)
@@ -882,7 +912,7 @@ function (@main)(ARGS)
             i += 1
         end
     end
-    
+
     run_server(host=host, port=port)
 end
 
