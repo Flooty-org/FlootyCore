@@ -5,7 +5,7 @@ using UUIDs
 using JSON3
 
 using FlootyAbstract
-using FlootyAbstract: create_message, content, AbstractFlootyError, AbstractMessage, provider, list_provider_models, context, tools, create_agent, call_name, call_arguments, execute_tool
+using FlootyAbstract: create_message, content, AbstractFlootyError, AbstractMessage, provider, list_provider_models, context, tools, create_agent, call_name, call_arguments, execute_tool, response_message, response_has_tool_calls
 
 using FlootyAgents
 using FlootySessions
@@ -122,22 +122,22 @@ function handle_identify(handler::CoreProtocolHandler, req::IdentifyRequest)
 end
 
 function handle_create_session(handler::CoreProtocolHandler, req::CreateSessionRequest, model::CoreModel)
-    # Use default model if not specified
+    # Use default provider/model if not specified
+    provider_str = isempty(req.provider) ? "ollama" : req.provider
+    provider_sym = Symbol(provider_str)
     model_name = isempty(req.model) ? "nemotron-3-nano:30b-cloud" : req.model
 
-    # Create provider instance for tool conversion
-    prov = FlootyAbstract.create_provider_instance(:ollama) # TODO hardcoded provider
+    prov = FlootyAbstract.create_provider_instance(provider_sym)
 
-    # Convert FlootySessions.Tool to OllamaTool with error handling
     session_tools = list_default_tools()
-    ollama_tools = try
+    built_tools = try
         [FlootyAbstract.build_tool(t, prov) for t in session_tools]
     catch e
         @warn "Failed to build tools, continuing without tools" error=e
         []
     end
 
-    agent = create_agent("Assistant", :ollama; model=model_name, tools=ollama_tools) # TODO hardcoded
+    agent = create_agent("Assistant", provider_sym; model=model_name, tools=built_tools)
     session = create_session!(model.manager, req.name; root_agent=agent)
     set_active_session!(model.manager, session.id)
 
@@ -231,19 +231,15 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
 
         @info "handle_send_message: Got result from chat" result_type=typeof(result) has_result=(result !== nothing)
 
-        # Check if assistant message with tool_calls needs to be added to context
-        if result !== nothing && hasproperty(result, :message) && result.message !== nothing
-            msg = result.message
+        if result !== nothing && response_has_tool_calls(result)
+            msg = response_message(result)
             msg_tool_calls = tool_calls(msg)
             @info "handle_send_message: Message has tool_calls" tool_calls=(msg_tool_calls !== nothing && !isempty(msg_tool_calls)) tool_calls_count=(msg_tool_calls === nothing ? 0 : length(msg_tool_calls))
 
-            # If message has tool_calls, ensure it's in the context
-            if msg_tool_calls !== nothing && !isempty(msg_tool_calls)
-                messages = get_messages(agent.context)
-                if isempty(messages) || role(last(messages)) != "assistant" || content(last(messages)) != content(msg)
-                    @info "handle_send_message: Adding assistant message with tool_calls to context"
-                    FlootyAbstract.add_message!(agent.context, msg)
-                end
+            messages = get_messages(agent.context)
+            if isempty(messages) || role(last(messages)) != "assistant" || content(last(messages)) != content(msg)
+                @info "handle_send_message: Adding assistant message with tool_calls to context"
+                FlootyAbstract.add_message!(agent.context, msg)
             end
         end
 
@@ -730,19 +726,13 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
 
         @info "_continue_after_tool: chat returned" response_type=typeof(response)
 
-        # Check if response has more tool calls
-        if response !== nothing && hasproperty(response, :message) && response.message !== nothing
-            tcs = tool_calls(response.message)
+        if response !== nothing && response_has_tool_calls(response)
+            tcs = tool_calls(response_message(response))
             @info "_continue_after_tool: checking for more tool calls" has_tool_calls=(tcs !== nothing && !isempty(tcs))
 
             if tcs !== nothing && !isempty(tcs)
-                # More tool calls detected - process them inline
                 @info "_continue_after_tool: More tool calls detected, processing..."
 
-                # Note: FlootyAbstract.chat already added assistant message to context
-                # Do not add it again to avoid duplicates
-
-                # Queue all tool calls but only show FIRST one (like tui.jl)
                 pending_tools = Dict{String,Any}[]
                 for tc in tcs
                     tool_call_id = string(uuid4())
@@ -756,15 +746,12 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
                     ))
                 end
 
-                # Store pending tools in session metadata
                 session.metadata["pending_tool_calls"] = pending_tools
                 session.metadata["current_tool_index"] = 1
 
-                # Add system message only for the FIRST tool (like tui.jl)
                 first_tool = pending_tools[1]
                 _add_tool_request_message!(agent, first_tool["tool_name"], first_tool["arguments"])
 
-                # Send ToolCallEvent to client for the first tool only
                 if conn !== nothing
                     tool_event = ToolCallEvent(
                         "tool_call",
