@@ -266,7 +266,9 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
         end
 
         last_msg = last(messages)
-        @info "_stream_response: last message" role=role(last_msg) content_len=length(content(last_msg)) msg_type=typeof(last_msg)
+        last_content = content(last_msg)
+        content_len = last_content === nothing ? 0 : length(last_content)
+        @info "_stream_response: last message" role=role(last_msg) content_len=content_len msg_type=typeof(last_msg)
 
         msg_tool_calls = tool_calls(last_msg)
         @info "_stream_response: tool_calls" has_tool_calls=(msg_tool_calls !== nothing) tool_calls_count=(msg_tool_calls === nothing ? 0 : length(msg_tool_calls))
@@ -280,28 +282,23 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
                 tool_call_id = string(uuid4())
                 tool_name = call_name(tc)
                 args = call_arguments(tc)
+                args_dict = args === nothing ? Dict{String,Any}() : args
 
                 push!(pending_tools, Dict(
                     "tool_call_id" => tool_call_id,
                     "tool_name" => tool_name,
-                    "arguments" => args
+                    "arguments" => args_dict
                 ))
             end
 
-            # Store pending tools in session metadata
             session.metadata["pending_tool_calls"] = pending_tools
             session.metadata["current_tool_index"] = 1
             session.metadata["agent"] = agent
             session.metadata["streaming_session"] = session
 
-            # Add system message only for the FIRST tool (like tui.jl)
             first_tool = pending_tools[1]
             _add_tool_request_message!(agent, first_tool["tool_name"], first_tool["arguments"])
 
-            # Send first tool call event
-            first_tool_id = first_tool["tool_call_id"]
-            # Send first tool call for approval
-            first_tool = pending_tools[1]
             tool_event = ToolCallEvent(
                 "tool_call",
                 string(session.id),
@@ -370,10 +367,11 @@ function handle_get_messages(handler::CoreProtocolHandler, req::GetMessagesReque
         messages = get_full_history(agent.context)
         @info "handle_get_messages: $(length(messages)) messages in context for session $(req.session_id)"
         msg_items = map(messages) do m
-            # Convert stored unix timestamp to DateTime
             msg_timestamp = unix2datetime(m.timestamp)
             msg = m.message
-            @info "  Message: role=$(role(msg)) content_len=$(length(content(msg)))"
+            msg_content = content(msg)
+            content_len = msg_content === nothing ? 0 : length(msg_content)
+            @info "  Message: role=$(role(msg)) content_len=$(content_len)"
             MessageItem(msg, msg_timestamp, agent.model, agent.name)
         end
 
@@ -738,11 +736,12 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
                     tool_call_id = string(uuid4())
                     tool_name = call_name(tc)
                     args = call_arguments(tc)
+                    args_dict = args === nothing ? Dict{String,Any}() : args
 
                     push!(pending_tools, Dict(
                         "tool_call_id" => tool_call_id,
                         "tool_name" => tool_name,
-                        "arguments" => args
+                        "arguments" => args_dict
                     ))
                 end
 
@@ -876,6 +875,7 @@ function (@main)(ARGS)
 
     host = "0.0.0.0"
     port = 8081
+    log_level = "info"
 
     i = 1
     while i <= length(ARGS)
@@ -885,20 +885,31 @@ function (@main)(ARGS)
         elseif ARGS[i] == "--port" && i + 1 <= length(ARGS)
             port = parse(Int, ARGS[i+1])
             i += 2
+        elseif ARGS[i] == "--log-level" && i + 1 <= length(ARGS)
+            log_level = lowercase(ARGS[i+1])
+            i += 2
         elseif ARGS[i] == "--help" || ARGS[i] == "-h"
             println("FlootyCore Server")
             println()
             println("Usage: julia -m FlootyCore [options]")
             println()
             println("Options:")
-            println("  --host HOST    Bind address (default: 0.0.0.0)")
-            println("  --port PORT    Port number (default: 8081)")
-            println("  --help, -h     Show this help")
+            println("  --host HOST         Bind address (default: 0.0.0.0)")
+            println("  --port PORT         Port number (default: 8081)")
+            println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
+            println("  --help, -h          Show this help")
             return
         else
             i += 1
         end
     end
+
+    level = get(
+        Dict("debug" => Base.CoreLogging.Debug, "info" => Base.CoreLogging.Info, "warn" => Base.CoreLogging.Warn, "error" => Base.CoreLogging.Error),
+        log_level,
+        Base.CoreLogging.Info
+    )
+    Base.CoreLogging.global_logger(Base.CoreLogging.ConsoleLogger(stderr, level))
 
     run_server(host=host, port=port)
 end
