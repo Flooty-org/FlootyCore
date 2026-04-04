@@ -59,6 +59,19 @@ mutable struct CoreProtocolHandler <: FlootyAbstract.AbstractServerProtocol
     end
 end
 
+# Helper function to send message to all connected clients
+function broadcast_message(model::CoreModel, msg::FlootyAbstract.AbstractProtocolMessage)
+    if model.active_server !== nothing && !isempty(model.active_server.connections)
+        for conn in values(model.active_server.connections)
+            try
+                FlootyAbstract.send_message(conn, msg)
+            catch e
+                @warn "Failed to send message to connection" error=e connection_id=conn.id
+            end
+        end
+    end
+end
+
 function _dispatch_request(handler::CoreProtocolHandler, msg::FlootyAbstract.AbstractClientRequest)
     model = get_model()
 
@@ -245,8 +258,7 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
 
         # Only trigger streaming if we got a valid result
         if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
-            conn = first(values(model.active_server.connections))
-            @async _stream_response(conn, session, agent, model)
+            @async _stream_response(model, session, agent, model)
         end
 
         return MessageAckResponse("message_ack", string(session.id), now())
@@ -255,7 +267,7 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
     end
 end
 
-function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::Session, agent, model::CoreModel)
+function _stream_response(model::CoreModel, session::Session, agent, model_ref::CoreModel)
     try
         # Check last message for tool calls
         messages = get_messages(agent.context)
@@ -307,8 +319,8 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
                 Dict{String,String}(k => string(v) for (k, v) in first_tool["arguments"]),
                 now()
             )
-            FlootyAbstract.send_message(conn, tool_event)
-            @info "_stream_response: First ToolCallEvent sent, waiting for approval"
+            broadcast_message(model, tool_event)
+            @info "_stream_response: First ToolCallEvent broadcast, waiting for approval"
             return
         end
 
@@ -317,9 +329,9 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
         msg_content = content(last_msg)
         msg_content = msg_content === nothing ? "" : msg_content
 
-        FlootyAbstract.send_message(conn, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
-        FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
-        @info "_stream_response: stream events sent"
+        broadcast_message(model, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
+        broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
+        @info "_stream_response: stream events broadcasted"
 
     catch e
         @error "_stream_response error" error=e
@@ -334,7 +346,7 @@ function _stream_response(conn::FlootyWebSockets.WebSocketConnection, session::S
                 # Ignore errors when adding error message
             end
         end
-        FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
+        broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
     end
 end
 
@@ -555,12 +567,6 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Tool call ID mismatch", now())
     end
 
-    conn = if model.active_server !== nothing && !isempty(model.active_server.connections)
-        first(values(model.active_server.connections))
-    else
-        nothing
-    end
-
     agent = get(session.metadata, "agent", nothing)
     if agent === nothing
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Agent not found", now())
@@ -589,22 +595,20 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                 next_tool = pending_tools[current_idx + 1]
                 # Add system message for next tool (like tui.jl)
                 _add_tool_request_message!(agent, next_tool["tool_name"], next_tool["arguments"])
-                if conn !== nothing
-                    tool_event = ToolCallEvent(
-                        "tool_call",
-                        string(session.id),
-                        next_tool["tool_call_id"],
-                        next_tool["tool_name"],
-                        Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
-                        now()
-                    )
-                    FlootyAbstract.send_message(conn, tool_event)
-                    @info "handle_execute_tool: Sent next tool call $(next_tool["tool_name"])"
-                end
+                tool_event = ToolCallEvent(
+                    "tool_call",
+                    string(session.id),
+                    next_tool["tool_call_id"],
+                    next_tool["tool_name"],
+                    Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
+                    now()
+                )
+                broadcast_message(model, tool_event)
+                @info "handle_execute_tool: Broadcast next tool call $(next_tool["tool_name"])"
             else
                 # All tools done, continue chat asynchronously
                 # Return immediately so user sees tool result, then get LLM response in background
-                @async _continue_after_tool(conn, session, agent, model)
+                @async _continue_after_tool(model, session, agent, model)
             end
 
             return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
@@ -620,7 +624,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
 
             if current_idx + 1 <= length(pending_tools)
                 next_tool = pending_tools[current_idx + 1]
-                if conn !== nothing
+                if model.active_server !== nothing && !isempty(model.active_server.connections)
                     tool_event = ToolCallEvent(
                         "tool_call",
                         string(session.id),
@@ -629,10 +633,10 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                         Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
                         now()
                     )
-                    FlootyAbstract.send_message(conn, tool_event)
+                    broadcast_message(model, tool_event)
                 end
             else
-                _continue_after_tool(conn, session, agent, model)
+                _continue_after_tool(model, session, agent, model)
             end
 
             return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, error_msg, now())
@@ -652,7 +656,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             next_tool = pending_tools[current_idx + 1]
             # Add system message for next tool (like tui.jl)
             _add_tool_request_message!(agent, next_tool["tool_name"], next_tool["arguments"])
-            if conn !== nothing
+            if model.active_server !== nothing && !isempty(model.active_server.connections)
                 tool_event = ToolCallEvent(
                     "tool_call",
                     string(session.id),
@@ -661,11 +665,11 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                     Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
                     now()
                 )
-                FlootyAbstract.send_message(conn, tool_event)
-                @info "handle_execute_tool: Sent next tool call after denial $(next_tool["tool_name"])"
+                broadcast_message(model, tool_event)
+                @info "handle_execute_tool: Broadcast next tool call after denial $(next_tool["tool_name"])"
             end
         else
-            @async _continue_after_tool(conn, session, agent, model)
+            @async _continue_after_tool(model, session, agent, model)
         end
 
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
@@ -716,7 +720,7 @@ function _add_tool_request_message!(agent, tool_name, args)
     FlootyAbstract.add_message!(agent.context, sys_msg)
 end
 
-function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
+function _continue_after_tool(model::CoreModel, session::Session, agent, model_ref::CoreModel)
     try
         # Continue conversation with LLM
         # Capture the response and check for more tool calls (like tui.jl)
@@ -751,24 +755,22 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
                 first_tool = pending_tools[1]
                 _add_tool_request_message!(agent, first_tool["tool_name"], first_tool["arguments"])
 
-                if conn !== nothing
-                    tool_event = ToolCallEvent(
-                        "tool_call",
-                        string(session.id),
-                        first_tool["tool_call_id"],
-                        first_tool["tool_name"],
-                        Dict{String,String}(k => string(v) for (k, v) in first_tool["arguments"]),
-                        now()
-                    )
-                    FlootyAbstract.send_message(conn, tool_event)
-                    @info "_continue_after_tool: Sent ToolCallEvent for $(first_tool["tool_name"])"
-                end
+                tool_event = ToolCallEvent(
+                    "tool_call",
+                    string(session.id),
+                    first_tool["tool_call_id"],
+                    first_tool["tool_name"],
+                    Dict{String,String}(k => string(v) for (k, v) in first_tool["arguments"]),
+                    now()
+                )
+                broadcast_message(model, tool_event)
+                @info "_continue_after_tool: Broadcast ToolCallEvent for $(first_tool["tool_name"])"
 
                 return
             end
         end
 
-        # No more tool calls - send the response to client
+        # No more tool calls - send the response to all clients
         messages = get_messages(agent.context)
         if isempty(messages)
             return
@@ -778,16 +780,14 @@ function _continue_after_tool(conn, session::Session, agent, model::CoreModel)
         msg_content = content(last_msg)
         msg_content = msg_content === nothing ? "" : msg_content
 
-        if conn !== nothing
-            FlootyAbstract.send_message(conn, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
-            FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
-        end
+        broadcast_message(model, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
+        broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
 
     catch e
         @error "_continue_after_tool error" error=e
         error_msg = "Error after tool: $e"
-        if conn !== nothing
-            FlootyAbstract.send_message(conn, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
+        if model.active_server !== nothing && !isempty(model.active_server.connections)
+            FlootyAbstract.send_message(model, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
         end
     end
 end
@@ -816,8 +816,7 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
 
     # Trigger streaming
     if model.active_server !== nothing && !isempty(model.active_server.connections)
-        conn = first(values(model.active_server.connections))
-        @async _stream_response(conn, session, agent, model)
+        @async _stream_response(model, session, agent, model)
     end
 
     return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
