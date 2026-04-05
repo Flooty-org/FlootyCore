@@ -611,8 +611,13 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                 @async _continue_after_tool(model, session, agent, model)
             end
 
-            return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
+            # Broadcast tool executed to all clients
+            if model.active_server !== nothing && !isempty(model.active_server.connections)
+                exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
+                broadcast_message(model, exec_event)
+            end
 
+            return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
         catch e
             error_msg = "Tool execution failed: $e"
             prov = provider(agent)
@@ -670,6 +675,12 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             end
         else
             @async _continue_after_tool(model, session, agent, model)
+        end
+
+        # Broadcast tool executed (denied) to all clients
+        if model.active_server !== nothing && !isempty(model.active_server.connections)
+            exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
+            broadcast_message(model, exec_event)
         end
 
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
