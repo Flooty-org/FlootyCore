@@ -17,6 +17,7 @@ using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInf
 using FlootyBase
 using HTTP
 using JSON3
+using NamedPorts
 
 export ServerConfig, run_server
 export CoreProtocolHandler, CoreModel
@@ -920,25 +921,50 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
     return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
 end
 
-function run_server(; host::String="0.0.0.0", port::Int=8081)
+function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core")
     println("="^60)
     println("FlootyCore Server")
     println("="^60)
-    println("Host: $(host)")
-    println("Port: $(port)")
-    println("PID: $(getpid())")
-    println("Started: $(now())")
+    
+    # Auto-start NamedPort proxy if not running
+    if !NamedPorts.is_proxy_running()
+        @info "Starting NamedPort proxy..."
+        @async NamedPorts.start_proxy()
+        sleep(1)
+    end
+    
+    # NamedPorts requires port in 4000-4999 range for app ports
+    # Find a free port in that range if user port is outside
+    actual_port = port
+    if port < 4000 || port > 4999
+        actual_port = NamedPorts.find_free_port(4000, 4999)
+        if port != 8081  # Only warn if user explicitly set a port
+            @warn "Port $port outside NamedPorts range (4000-4999), using $actual_port instead"
+        end
+    end
+    
+    # Register with NamedPorts for stable URL
+    state_dir = NamedPorts.resolve_state_dir(NamedPorts.DEFAULT_PROXY_PORT)
+    NamedPorts.ensure_state_dir(state_dir)
+    store = NamedPorts.RouteStore(state_dir)
+    NamedPorts.add_route!(store, name, actual_port, getpid())
+    
+    println("NamedPort: ws://$(name).localhost:1355")
+    println("Direct:    ws://$(host):$(actual_port)")
+    println("PID:       $(getpid())")
+    println("Started:   $(now())")
     println("="^60)
 
     model = get_model()
 
     handler = CoreProtocolHandler()
-    server = WebSocketServer(handler; host=host, port=port)
+    server = WebSocketServer(handler; host=host, port=actual_port)
     model.active_server = server
     start_server!(server)
 
     println()
     println("Server is running. Press Ctrl+C to stop.")
+    println("Connect FlootyApp to: ws://$(name).localhost:1355")
     println()
 
     try
@@ -953,6 +979,7 @@ function run_server(; host::String="0.0.0.0", port::Int=8081)
         end
     finally
         stop_server!(server)
+        NamedPorts.remove_route!(store, name)
         println("Server stopped.")
     end
 end
