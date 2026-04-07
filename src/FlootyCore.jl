@@ -12,7 +12,7 @@ using FlootySessions
 using FlootySessions: Session, SessionManager, session_tools, list_default_tools, create_session!, set_active_session!, get_active_session, get_session, list_sessions, close_session!, get_messages, add_message!, get_full_history
 
 using FlootyWebSockets
-using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInfo, ListModelsRequest, ListModelsResponse, ModelInfo, StreamChunkEvent, StreamCompleteEvent, SaveSessionsRequest, SaveSessionsResponse, SetModelRequest, SetModelResponse, DeleteMessageRequest, EditMessageRequest, GenerateNameRequest, ExecuteToolRequest, EditAndRegenerateRequest, MessageDeletedResponse, MessageEditedResponse, NameGeneratedResponse, ToolExecutedResponse, EditAndRegenerateResponse, ToolCallEvent, MessageItem
+using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInfo, ListModelsRequest, ListModelsResponse, ModelInfo, StreamChunkEvent, StreamCompleteEvent, SaveSessionsRequest, SaveSessionsResponse, SetModelRequest, SetModelResponse, DeleteMessageRequest, EditMessageRequest, GenerateNameRequest, ExecuteToolRequest, EditAndRegenerateRequest, MessageDeletedResponse, MessageEditedResponse, NameGeneratedResponse, ToolExecutedResponse, EditAndRegenerateResponse, ToolCallEvent, MessageItem, ListFilesRequest, ListFilesResponse, FileInfo
 
 using FlootyBase
 using HTTP
@@ -109,6 +109,8 @@ function _dispatch_request(handler::CoreProtocolHandler, msg::FlootyAbstract.Abs
         return handle_execute_tool(handler, msg, model)
     elseif msg isa EditAndRegenerateRequest
         return handle_edit_and_regenerate(handler, msg, model)
+    elseif msg isa ListFilesRequest
+        return handle_list_files(handler, msg)
     else
         return ErrorResponse("error", "unknown_type", "Unknown request type: $(typeof(msg))", now())
     end
@@ -138,7 +140,7 @@ function handle_create_session(handler::CoreProtocolHandler, req::CreateSessionR
     # Use default provider/model if not specified
     provider_str = isempty(req.provider) ? "ollama" : req.provider
     provider_sym = Symbol(provider_str)
-    model_name = isempty(req.model) ? "nemotron-3-nano:30b-cloud" : req.model
+    model_name = isempty(req.model) ? "kimi-k2.5:cloud" : req.model
 
     prov = FlootyAbstract.create_provider_instance(provider_sym)
 
@@ -227,12 +229,28 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
             return ErrorResponse("error", "no_agent", "Session has no agent", now())
         end
 
-        @info "handle_send_message: Sending message to agent" content=req.content model=agent.model tools_count=length(agent.tools)
+        @info "handle_send_message: Sending message to agent" content=req.content model=agent.model tools_count=length(agent.tools) attachments_count=isa(req.attachments, Vector) ? length(req.attachments) : 0
 
         # Add user message via FlootyAgents chat
         # Use auto_tools=false to allow client to control tool execution
         result = try
-            FlootyAbstract.chat(agent, req.content; stream=false, auto_tools=false)
+            # Check if we have attachments
+            if isa(req.attachments, Vector) && !isempty(req.attachments)
+                # Create attachments from request data
+                prov = provider(agent)
+                attachment_paths = String[]
+                mime_types = String[]
+                for att_info in req.attachments
+                    if haskey(att_info, "path")
+                        push!(attachment_paths, att_info["path"])
+                        push!(mime_types, get(att_info, "mime", ""))
+                    end
+                end
+                attachments = FlootyAbstract.create_attachments(prov, attachment_paths, mime_types)
+                FlootyAbstract.chat(agent, req.content, attachments; stream=false, auto_tools=false)
+            else
+                FlootyAbstract.chat(agent, req.content; stream=false, auto_tools=false)
+            end
         catch e
             # Add error as a tool message to agent's context (shows in red in TUI)
             error_msg = "Error: $(sprint(showerror, e))"
@@ -401,6 +419,75 @@ function handle_ping(handler::CoreProtocolHandler, req::PingRequest)
     return PongResponse("pong", now())
 end
 
+function handle_list_files(handler::CoreProtocolHandler, req::ListFilesRequest)
+    try
+        path = isempty(req.path) || req.path == "." ? pwd() : req.path
+        
+        if !isdir(path)
+            return ListFilesResponse("files_list", req.path, FileInfo[], "Not a directory: $path", now())
+        end
+        
+        files = FileInfo[]
+        
+        # Always add parent directory entry if not at root
+        if path != "/" && !isempty(path)
+            parent = dirname(realpath(path))
+            push!(files, FileInfo("..", parent, true, 0, "", "inode/directory"))
+        end
+        
+        for entry in readdir(path)
+            full_path = joinpath(path, entry)
+            try
+                is_dir = isdir(full_path)
+                size = is_dir ? 0 : filesize(full_path)
+                modified = Dates.format(Dates.unix2datetime(mtime(full_path)), "yyyy-mm-dd HH:MM:SS")
+                
+                # Guess mime type
+                mime = if is_dir
+                    "inode/directory"
+                else
+                    if endswith(entry, ".txt") || endswith(entry, ".md")
+                        "text/plain"
+                    elseif endswith(entry, ".jl")
+                        "text/julia"
+                    elseif endswith(entry, ".py")
+                        "text/x-python"
+                    elseif endswith(entry, ".js")
+                        "application/javascript"
+                    elseif endswith(entry, ".json")
+                        "application/json"
+                    elseif endswith(entry, ".png")
+                        "image/png"
+                    elseif endswith(entry, ".jpg") || endswith(entry, ".jpeg")
+                        "image/jpeg"
+                    elseif endswith(entry, ".gif")
+                        "image/gif"
+                    elseif endswith(entry, ".webp")
+                        "image/webp"
+                    elseif endswith(entry, ".html") || endswith(entry, ".htm")
+                        "text/html"
+                    elseif endswith(entry, ".css")
+                        "text/css"
+                    else
+                        "application/octet-stream"
+                    end
+                end
+                
+                push!(files, FileInfo(entry, full_path, is_dir, size, modified, mime))
+            catch e
+                @warn "Failed to stat file" entry=entry error=e
+            end
+        end
+        
+        # Sort: directories first, then by name
+        sort!(files, by=f -> (f.is_dir ? 0 : 1, lowercase(f.name)))
+        
+        return ListFilesResponse("files_list", path, files, nothing, now())
+    catch e
+        return ListFilesResponse("files_list", req.path, FileInfo[], "Error listing directory: $e", now())
+    end
+end
+
 function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest)
     all_models = ModelInfo[]
 
@@ -472,7 +559,7 @@ function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, mo
         @info "Set model to $(req.model) with provider $(req.provider)"
     end
 
-    return SetModelResponse("model_set", req.session_id, req.model, req.provider, now())
+    return SetModelResponse("set_model_complete", req.session_id, req.model, req.provider, now())
 end
 
 function handle_delete_message(handler::CoreProtocolHandler, req::DeleteMessageRequest, model::CoreModel)

@@ -12,6 +12,7 @@ FlootySessions = "963c42d5-230d-4615-aa6e-0698ef3b700d"
 FlootyWebSockets = "8d9f2a1c-7e3b-4c5d-a6b7-8c9d0e1f2a3b"
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
 JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+NamedPorts = "e0f0ccce-b71f-4aa2-813c-7b03f6beb6e8"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
@@ -20,6 +21,7 @@ FlootyAbstract = {path = "../FlootyAbstract"}
 FlootyAgents = {path = "../FlootyAgents"}
 FlootyBase = {path = "../FlootyBase"}
 FlootyWebSockets = {path = "../FlootyWebSockets"}
+NamedPorts = {path = "/Users/arhik/.julia/dev/NamedPorts"}
 
 [compat]
 Dates = "1.11.0"
