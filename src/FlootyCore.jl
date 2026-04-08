@@ -637,26 +637,33 @@ end
 function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolRequest, model::CoreModel)
     session = get_active_session(model.manager)
     if session === nothing
+        @warn "handle_execute_tool: No active session"
         return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
 
     pending_tools = get(session.metadata, "pending_tool_calls", nothing)
+    current_idx = get(session.metadata, "current_tool_index", 1)
+    @info "handle_execute_tool START" tool_call_id=req.tool_call_name[1:min(8,length(req.tool_call_id))] execute=req.execute pending_count=(pending_tools === nothing ? 0 : length(pending_tools)) current_idx=current_idx
+    
     if pending_tools === nothing || isempty(pending_tools)
+        @warn "handle_execute_tool: No pending tools"
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No pending tool calls", now())
     end
 
-    current_idx = get(session.metadata, "current_tool_index", 1)
     if current_idx > length(pending_tools)
+        @warn "handle_execute_tool: Index out of range" current_idx=current_idx pending_count=length(pending_tools)
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "No more pending tool calls", now())
     end
 
     current_tool = pending_tools[current_idx]
     if current_tool["tool_call_id"] != req.tool_call_id
+        @error "handle_execute_tool: ID mismatch" expected=current_tool["tool_call_id"][1:min(8,length(current_tool["tool_call_id"]))] received=req.tool_call_id[1:min(8,length(req.tool_call_id))]
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Tool call ID mismatch", now())
     end
 
     agent = get(session.metadata, "agent", nothing)
     if agent === nothing
+        @warn "handle_execute_tool: No agent"
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Agent not found", now())
     end
 
@@ -666,6 +673,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
 
         try
             result = execute_tool(tool_name, args)
+            @info "handle_execute_tool: Tool executed" tool_name=tool_name success=result.success
 
             args_str = join(["$k=$v" for (k, v) in args], " ")
             output = result.success ? string(result.data) : "Error: $(string(result.error))"
@@ -677,10 +685,21 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
 
             # Increment index and check for more tools
             session.metadata["current_tool_index"] = current_idx + 1
+            @info "handle_execute_tool: Advanced to index" new_idx=(current_idx + 1) total_pending=length(pending_tools)
+
+            # Broadcast current tool executed FIRST (before potentially sending next tool)
+            # This ensures proper event ordering: complete current -> then send next
+            exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
+            @info "Broadcasting ToolExecutedResponse" tool_call_id=req.tool_call_id[1:min(8,length(req.tool_call_id))] success=result.success
+            if model.active_server !== nothing && !isempty(model.active_server.connections)
+                broadcast_message(model, exec_event)
+                @info "ToolExecutedResponse broadcast complete"
+            end
 
             # Send next tool call if available, otherwise continue chat
             if current_idx + 1 <= length(pending_tools)
                 next_tool = pending_tools[current_idx + 1]
+                @info "Preparing next tool call" next_tool_name=next_tool["tool_name"] next_tool_id=next_tool["tool_call_id"][1:min(8,length(next_tool["tool_call_id"]))]
                 # Add system message for next tool (like tui.jl)
                 _add_tool_request_message!(agent, next_tool["tool_name"], next_tool["arguments"])
                 tool_event = ToolCallEvent(
@@ -691,21 +710,16 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                     Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
                     now()
                 )
+                @info "Broadcasting next ToolCallEvent" tool_name=next_tool["tool_name"] tool_call_id=next_tool["tool_call_id"][1:min(8,length(next_tool["tool_call_id"]))] session_id=string(session.id)[1:min(8,length(string(session.id)))]
                 broadcast_message(model, tool_event)
-                @info "handle_execute_tool: Broadcast next tool call $(next_tool["tool_name"])"
+                @info "handle_execute_tool: Broadcast complete for $(next_tool["tool_name"])"
             else
                 # All tools done, continue chat asynchronously
                 # Return immediately so user sees tool result, then get LLM response in background
                 @async _continue_after_tool(model, session, agent, model)
             end
 
-            # Broadcast tool executed to all clients
-            if model.active_server !== nothing && !isempty(model.active_server.connections)
-                exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
-                broadcast_message(model, exec_event)
-            end
-
-            return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
+            return exec_event
         catch e
             error_msg = "Tool execution failed: $e"
             prov = provider(agent)
@@ -714,6 +728,12 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
 
             # Still increment index and continue with next tool
             session.metadata["current_tool_index"] = current_idx + 1
+
+            # Broadcast tool executed FIRST (error case), then next tool if available
+            exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, error_msg, now())
+            if model.active_server !== nothing && !isempty(model.active_server.connections)
+                broadcast_message(model, exec_event)
+            end
 
             if current_idx + 1 <= length(pending_tools)
                 next_tool = pending_tools[current_idx + 1]
@@ -732,51 +752,93 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                 _continue_after_tool(model, session, agent, model)
             end
 
-            return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, error_msg, now())
+            return exec_event
         end
     else
-        # User denied tool execution
+        # User denied tool execution or wants to do something else
         prov = provider(agent)
-        skip_content = "\$ $(current_tool["tool_name"])\n[User cancelled tool execution]"
-
-        skip_msg = create_message(prov, "tool", skip_content)
-        FlootyAbstract.add_message!(agent.context, skip_msg)
-
-        # Increment index and check for more tools
-        session.metadata["current_tool_index"] = current_idx + 1
-
-        if current_idx + 1 <= length(pending_tools)
-            next_tool = pending_tools[current_idx + 1]
-            # Add system message for next tool (like tui.jl)
-            _add_tool_request_message!(agent, next_tool["tool_name"], next_tool["arguments"])
+        
+        # Check if user provided alternative input ("do something else")
+        alternative_input = get(req.arguments, "alternative_input", "")
+        isempty_alternative = isempty(strip(alternative_input))
+        
+        if isempty_alternative
+            # Standard denial - just skip this tool
+            skip_content = "\$ $(current_tool["tool_name"])\n[User cancelled tool execution]"
+            skip_msg = create_message(prov, "tool", skip_content)
+            FlootyAbstract.add_message!(agent.context, skip_msg)
+            
+            @info "handle_execute_tool: User denied tool, clearing remaining tools"
+        else            # User provided alternative - clear all remaining tools and use their input
+            skip_content = "\$ $(current_tool["tool_name"])\n[User chose alternative: $alternative_input]"
+            skip_msg = create_message(prov, "tool", skip_content)
+            FlootyAbstract.add_message!(agent.context, skip_msg)
+            
+            # Clear all remaining pending tools - we're taking a different path
+            session.metadata["pending_tool_calls"] = Dict{String,Any}[]
+            session.metadata["current_tool_index"] = 0
+            
+            # Add user's alternative message as a user message
+            user_msg = create_message(prov, "user", alternative_input)
+            FlootyAbstract.add_message!(agent.context, user_msg)
+            
+            @info "handle_execute_tool: User chose alternative, cleared all tools" alternative=alternative_input
+            
+            # Broadcast tool executed
+            exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Alternative chosen: $(first(alternative_input, 50))...", now())
             if model.active_server !== nothing && !isempty(model.active_server.connections)
-                tool_event = ToolCallEvent(
-                    "tool_call",
-                    string(session.id),
-                    next_tool["tool_call_id"],
-                    next_tool["tool_name"],
-                    Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
-                    now()
-                )
-                broadcast_message(model, tool_event)
-                @info "handle_execute_tool: Broadcast next tool call after denial $(next_tool["tool_name"])"
+                broadcast_message(model, exec_event)
             end
-        else
+            
+            # Continue with LLM using alternative input (async)
             @async _continue_after_tool(model, session, agent, model)
+            
+            return exec_event
         end
 
-        # Broadcast tool executed (denied) to all clients
+        # Increment index and check for more tools (standard denial path)
+        session.metadata["current_tool_index"] = current_idx + 1
+
+        # Broadcast tool executed for the denied tool
+        exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
         if model.active_server !== nothing && !isempty(model.active_server.connections)
-            exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
             broadcast_message(model, exec_event)
         end
 
-        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
+        # If standard denial with no alternative, clear remaining tools and stop
+        if current_idx + 1 <= length(pending_tools)
+            @info "handle_execute_tool: Clearing $(length(pending_tools) - current_idx) remaining tools due to denial"
+            # Clear remaining pending tools
+            session.metadata["pending_tool_calls"] = Dict{String,Any}[]
+            session.metadata["current_tool_index"] = 0
+        end
+        
+        return exec_event
     end
 end
 
 # Helper function to add tool request system message (like tui.jl)
 function _add_tool_request_message!(agent, tool_name, args)
+    # Check if this exact tool request was already added (deduplication)
+    messages = get_messages(agent.context)
+    args_str = isempty(args) ? "" : join(["$k=$v" for (k, v) in args], " ")
+    cmd_str = isempty(args_str) ? "no arguments" : args_str
+    
+    # Check last few messages for duplicate
+    check_limit = min(5, length(messages))
+    for i in 1:check_limit
+        idx = length(messages) - i + 1
+        msg = messages[idx]
+        if role(msg) == "system"
+            msg_content = content(msg)
+            if msg_content !== nothing &&
+               (occursin(tool_name, msg_content) || occursin("tool_request_", msg_content))
+                @info "_add_tool_request_message!: Skipping duplicate tool message for $tool_name"
+                return
+            end
+        end
+    end
+    
     prov = provider(agent)
     if tool_name in ["write", "edit"] && haskey(args, "path")
         # Special format for write/edit tools
