@@ -7,6 +7,7 @@ Runs a bootstrap node in FlootyCore to enable peer discovery.
 module Bootstrap
 
 using PeerCompute
+using NamedPorts
 using Logging
 
 export BootstrapConfig, BootstrapNode
@@ -16,28 +17,30 @@ export get_multiaddresses, is_running
 """
     BootstrapConfig
 
-Configuration for bootstrap node.
+Configuration for bootstrap node using NamedPorts for dynamic port allocation.
 """
 Base.@kwdef struct BootstrapConfig
-    p2p_port::Int = 4001
-    api_port::Int = 5001
+    p2p_named_port::String = "flooty-bootstrap-p2p"   # Named port for P2P (libp2p)
+    api_named_port::String = "flooty-bootstrap-api"     # Named port for HTTP API
     static_key_file::String = ""
-    enable::Bool = false  # Disabled by default
+    enable::Bool = false
 end
 
 """
     BootstrapNode
 
-Handle to running bootstrap node.
+Handle to running bootstrap node with NamedPort resolution.
 """
 mutable struct BootstrapNode
     config::BootstrapConfig
     running::Bool
     node_id::String
     multiaddresses::Vector{String}
+    p2p_port::Int
+    api_port::Int
 
     function BootstrapNode(config::BootstrapConfig)
-        new(config, false, "", String[])
+        new(config, false, "", String[], 0, 0)
     end
 end
 
@@ -59,7 +62,7 @@ end
 """
     start_bootstrap(config::BootstrapConfig) -> BootstrapNode
 
-Start bootstrap node with given configuration.
+Start bootstrap node with NamedPort allocation.
 """
 function start_bootstrap(config::BootstrapConfig)::Union{BootstrapNode, Nothing}
     config.enable || return nothing
@@ -68,7 +71,35 @@ function start_bootstrap(config::BootstrapConfig)::Union{BootstrapNode, Nothing}
     node.running && return node
 
     try
-        @info "Starting PeerCompute bootstrap node..." port=config.p2p_port
+        # Allocate ports using NamedPorts (find free ports in 4000-4999 range)
+        state_dir = NamedPorts.resolve_state_dir(NamedPorts.DEFAULT_PROXY_PORT)
+        if !ispath(state_dir)
+            mkpath(state_dir)
+        end
+        store = NamedPorts.RouteStore(state_dir)
+        
+        # Find or allocate ports
+        p2p_port = try
+            NamedPorts.find_port_by_name(config.p2p_named_port, default_port=4001)
+        catch
+            # Port not registered, find free one
+            NamedPorts.find_free_port(4000, 4999)
+        end
+        
+        api_port = try
+            NamedPorts.find_port_by_name(config.api_named_port, default_port=5001)
+        catch
+            NamedPorts.find_free_port(5000, 5999)
+        end
+        
+        # Register with NamedPorts
+        NamedPorts.add_route!(store, config.p2p_named_port, p2p_port, getpid())
+        NamedPorts.add_route!(store, config.api_named_port, api_port, getpid())
+        
+        node.p2p_port = p2p_port
+        node.api_port = api_port
+
+        @info "Starting PeerCompute bootstrap node..." p2p_port api_port
 
         # Generate static key if path provided and doesn't exist
         if !isempty(config.static_key_file) && !isfile(config.static_key_file)
@@ -78,10 +109,10 @@ function start_bootstrap(config::BootstrapConfig)::Union{BootstrapNode, Nothing}
         end
 
         # Start bootstrap node
-        PeerCompute.start_bootstrap_node_with_config(
-            config.p2p_port,
-            config.api_port,
-            config.static_key_file
+        PeerCompute.start_bootstrap_node(
+            p2p_port,
+            api_port,
+            isnothing(config.static_key_file) ? "" : config.static_key_file
         )
 
         # Get node info
@@ -89,8 +120,12 @@ function start_bootstrap(config::BootstrapConfig)::Union{BootstrapNode, Nothing}
         node.multiaddresses = PeerCompute.get_bootstrap_multiaddresses()
         node.running = true
 
-        @info "Bootstrap node started" node_id=node.node_id[1:min(16, length(node.node_id))]
-        @info "Bootstrap addresses:" node.multiaddresses
+        @info "Bootstrap node started" 
+            node_id=node.node_id[1:min(16, length(node.node_id))]
+            p2p_port=p2p_port
+            api_port=api_port
+            p2p_url="$(config.p2p_named_port).localhost:$(p2p_port)"
+            api_url="$(config.api_named_port).localhost:$(api_port)"
 
         return node
     catch e
@@ -102,15 +137,27 @@ end
 """
     stop_bootstrap() -> Bool
 
-Stop the running bootstrap node.
+Stop the running bootstrap node and clean up NamedPorts.
 """
 function stop_bootstrap()::Bool
-    BOOTSTRAP_NODE[] === nothing && return true
+    node = BOOTSTRAP_NODE[]
+    (node === nothing || !node.running) && return true
 
     try
         @info "Stopping bootstrap node..."
         PeerCompute.stop_bootstrap_node()
-        BOOTSTRAP_NODE[].running = false
+        
+        # Clean up NamedPorts
+        try
+            state_dir = NamedPorts.resolve_state_dir(NamedPorts.DEFAULT_PROXY_PORT)
+            store = NamedPorts.RouteStore(state_dir)
+            NamedPorts.remove_route!(store, node.config.p2p_named_port)
+            NamedPorts.remove_route!(store, node.config.api_named_port)
+        catch
+            # Ignore cleanup errors
+        end
+        
+        node.running = false
         @info "Bootstrap node stopped"
         return true
     catch e
@@ -136,8 +183,10 @@ function get_bootstrap_info()::Dict{String, Any}
     return Dict(
         "running" => true,
         "node_id" => node.node_id,
-        "p2p_port" => node.config.p2p_port,
-        "api_port" => node.config.api_port,
+        "p2p_port" => node.p2p_port,
+        "api_port" => node.api_port,
+        "p2p_named_port" => node.config.p2p_named_port,
+        "api_named_port" => node.config.api_named_port,
         "multiaddresses" => node.multiaddresses
     )
 end

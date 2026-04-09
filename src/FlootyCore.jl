@@ -1078,8 +1078,8 @@ function (@main)(ARGS)
         println("  --port PORT         Port number (default: 8081)")
         println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
         println("  --bootstrap         Start PeerCompute bootstrap node")
-        println("  --bootstrap-port P  Bootstrap P2P port (default: 4001)")
-        println("  --bootstrap-api P   Bootstrap API port (default: 5001)")
+        println("  --bootstrap-p2p NAME    Bootstrap P2P named port (default: flooty-bootstrap-p2p)")
+        println("  --bootstrap-api NAME    Bootstrap API named port (default: flooty-bootstrap-api)")
         println("  --help, -h          Show this help")
         return
     end
@@ -1088,8 +1088,8 @@ function (@main)(ARGS)
     port = 8081
     log_level = "info"
     bootstrap_enable = false
-    bootstrap_p2p_port = 4001
-    bootstrap_api_port = 5001
+    bootstrap_p2p_name = "flooty-bootstrap-p2p"
+    bootstrap_api_name = "flooty-bootstrap-api"
 
     i = 1
     while i <= length(ARGS)
@@ -1106,10 +1106,10 @@ function (@main)(ARGS)
             bootstrap_enable = true
             i += 1
         elseif ARGS[i] == "--bootstrap-port" && i + 1 <= length(ARGS)
-            bootstrap_p2p_port = parse(Int, ARGS[i+1])
+            bootstrap_p2p_name = ARGS[i+1]
             i += 2
         elseif ARGS[i] == "--bootstrap-api" && i + 1 <= length(ARGS)
-            bootstrap_api_port = parse(Int, ARGS[i+1])
+            bootstrap_api_name = ARGS[i+1]
             i += 2
         elseif ARGS[i] == "--help" || ARGS[i] == "-h"
             println("FlootyCore Server")
@@ -1121,8 +1121,8 @@ function (@main)(ARGS)
             println("  --port PORT         Port number (default: 8081)")
             println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
             println("  --bootstrap         Start PeerCompute bootstrap node")
-            println("  --bootstrap-port P  Bootstrap P2P port (default: 4001)")
-            println("  --bootstrap-api P   Bootstrap API port (default: 5001)")
+            println("  --bootstrap-p2p NAME    Bootstrap P2P named port (default: flooty-bootstrap-p2p)")
+            println("  --bootstrap-api NAME    Bootstrap API named port (default: flooty-bootstrap-api)")
             println("  --help, -h          Show this help")
             return
         else
@@ -1139,8 +1139,8 @@ function (@main)(ARGS)
 
     run_server(host=host, port=port, bootstrap_config=Bootstrap.BootstrapConfig(
         enable=bootstrap_enable,
-        p2p_port=bootstrap_p2p_port,
-        api_port=bootstrap_api_port
+        p2p_named_port=bootstrap_p2p_name,
+        api_named_port=bootstrap_api_name
     ))
 end
 
