@@ -22,9 +22,13 @@ using FlootyBase
 using HTTP
 using JSON3
 using NamedPorts
+using PeerCompute
+
+include("Bootstrap.jl")
 
 export ServerConfig, run_server
 export CoreProtocolHandler, CoreModel
+export Bootstrap, BootstrapConfig, start_bootstrap, stop_bootstrap
 
 struct ServerConfig
     host::String
@@ -987,10 +991,22 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
     return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
 end
 
-function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core")
+function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core", bootstrap_config::Bootstrap.BootstrapConfig=Bootstrap.BootstrapConfig())
     println("="^60)
     println("FlootyCore Server")
     println("="^60)
+    
+    # Start bootstrap node if enabled
+    if bootstrap_config.enable
+        bootstrap_node = Bootstrap.start_bootstrap(bootstrap_config)
+        if bootstrap_node !== nothing
+            println("Bootstrap node:   ENABLED")
+            println("Bootstrap addrs:  $(join(Bootstrap.get_multiaddresses(), ", ")[1:min(80, length(join(Bootstrap.get_multiaddresses(), ", ")))])")
+        else
+            println("Bootstrap node:   FAILED")
+        end
+        println("-"^60)
+    end
     
     # Auto-start NamedPort proxy if not running
     if !NamedPorts.is_proxy_running()
@@ -1046,6 +1062,7 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
     finally
         stop_server!(server)
         NamedPorts.remove_route!(store, name)
+        Bootstrap.stop_bootstrap()
         println("Server stopped.")
     end
 end
@@ -1057,15 +1074,22 @@ function (@main)(ARGS)
         println("Usage: julia -m FlootyCore [options]")
         println()
         println("Options:")
-        println("  --host HOST    Bind address (default: 0.0.0.0)")
-        println("  --port PORT    Port number (default: 8081)")
-        println("  --help, -h     Show this help")
+        println("  --host HOST         Bind address (default: 0.0.0.0)")
+        println("  --port PORT         Port number (default: 8081)")
+        println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
+        println("  --bootstrap         Start PeerCompute bootstrap node")
+        println("  --bootstrap-port P  Bootstrap P2P port (default: 4001)")
+        println("  --bootstrap-api P   Bootstrap API port (default: 5001)")
+        println("  --help, -h          Show this help")
         return
     end
 
     host = "0.0.0.0"
     port = 8081
     log_level = "info"
+    bootstrap_enable = false
+    bootstrap_p2p_port = 4001
+    bootstrap_api_port = 5001
 
     i = 1
     while i <= length(ARGS)
@@ -1078,6 +1102,15 @@ function (@main)(ARGS)
         elseif ARGS[i] == "--log-level" && i + 1 <= length(ARGS)
             log_level = lowercase(ARGS[i+1])
             i += 2
+        elseif ARGS[i] == "--bootstrap"
+            bootstrap_enable = true
+            i += 1
+        elseif ARGS[i] == "--bootstrap-port" && i + 1 <= length(ARGS)
+            bootstrap_p2p_port = parse(Int, ARGS[i+1])
+            i += 2
+        elseif ARGS[i] == "--bootstrap-api" && i + 1 <= length(ARGS)
+            bootstrap_api_port = parse(Int, ARGS[i+1])
+            i += 2
         elseif ARGS[i] == "--help" || ARGS[i] == "-h"
             println("FlootyCore Server")
             println()
@@ -1087,6 +1120,9 @@ function (@main)(ARGS)
             println("  --host HOST         Bind address (default: 0.0.0.0)")
             println("  --port PORT         Port number (default: 8081)")
             println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
+            println("  --bootstrap         Start PeerCompute bootstrap node")
+            println("  --bootstrap-port P  Bootstrap P2P port (default: 4001)")
+            println("  --bootstrap-api P   Bootstrap API port (default: 5001)")
             println("  --help, -h          Show this help")
             return
         else
@@ -1101,7 +1137,11 @@ function (@main)(ARGS)
     )
     Base.CoreLogging.global_logger(Base.CoreLogging.ConsoleLogger(stderr, level))
 
-    run_server(host=host, port=port)
+    run_server(host=host, port=port, bootstrap_config=Bootstrap.BootstrapConfig(
+        enable=bootstrap_enable,
+        p2p_port=bootstrap_p2p_port,
+        api_port=bootstrap_api_port
+    ))
 end
 
 end # module FlootyCore
