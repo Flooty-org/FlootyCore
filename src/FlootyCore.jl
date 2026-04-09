@@ -3,6 +3,10 @@ module FlootyCore
 using Dates
 using UUIDs
 using JSON3
+using Logging
+
+# Disable Julia @info/@debug logging for cleaner console output
+disable_logging(Logging.Info)
 
 using FlootyAbstract
 using FlootyAbstract: create_message, content, AbstractFlootyError, AbstractMessage, provider, list_provider_models, context, tools, create_agent, call_name, call_arguments, execute_tool, response_message, response_has_tool_calls
