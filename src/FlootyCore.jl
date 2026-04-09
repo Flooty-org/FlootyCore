@@ -643,7 +643,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
 
     pending_tools = get(session.metadata, "pending_tool_calls", nothing)
     current_idx = get(session.metadata, "current_tool_index", 1)
-    @info "handle_execute_tool START" tool_call_id=req.tool_call_name[1:min(8,length(req.tool_call_id))] execute=req.execute pending_count=(pending_tools === nothing ? 0 : length(pending_tools)) current_idx=current_idx
+    @info "handle_execute_tool START" tool_call_id=req.tool_call_id[1:min(8,length(req.tool_call_id))] execute=req.execute pending_count=(pending_tools === nothing ? 0 : length(pending_tools)) current_idx=current_idx
     
     if pending_tools === nothing || isempty(pending_tools)
         @warn "handle_execute_tool: No pending tools"
