@@ -19,16 +19,15 @@ using FlootyWebSockets
 using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInfo, ListModelsRequest, ListModelsResponse, ModelInfo, StreamChunkEvent, StreamCompleteEvent, SaveSessionsRequest, SaveSessionsResponse, SetModelRequest, SetModelResponse, DeleteMessageRequest, EditMessageRequest, GenerateNameRequest, ExecuteToolRequest, EditAndRegenerateRequest, MessageDeletedResponse, MessageEditedResponse, NameGeneratedResponse, ToolExecutedResponse, EditAndRegenerateResponse, ToolCallEvent, MessageItem, ListFilesRequest, ListFilesResponse, FileInfo
 
 using FlootyBase
+using FlootyStreams
 using HTTP
 using JSON3
 using NamedPorts
-using PeerCompute
 
-include("Bootstrap.jl")
+# Bootstrap.jl removed — bootstrap logic is now in FlootyStreams/PeerCompute
 
 export ServerConfig, run_server
 export CoreProtocolHandler, CoreModel
-export Bootstrap, BootstrapConfig, start_bootstrap, stop_bootstrap
 
 struct ServerConfig
     host::String
@@ -263,6 +262,7 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
         catch e
             # Add error as a tool message to agent's context (shows in red in TUI)
             error_msg = "Error: $(sprint(showerror, e))"
+            @error "handle_send_message: chat failed" error=error_msg
             prov = provider(agent)
             error_tool_msg = create_message(prov, "tool", error_msg)
             FlootyAbstract.add_message!(agent.context, error_tool_msg)
@@ -505,6 +505,7 @@ function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest
         (:ollama, Dict{Symbol,Any}(:baseURL => "http://localhost:11434")),
         (:openai, Dict{Symbol,Any}(:baseURL => "https://api.openai.com/v1", :apiKey => get(ENV, "OPENAI_API_KEY", ""))),
         (:chutes, Dict{Symbol,Any}(:baseURL => "https://llm.chutes.ai", :apiKey => get(ENV, "CHUTES_API_TOKEN", ""))),
+        (:peercompute, Dict{Symbol,Any}()),
     ]
 
     for (provider_id, config) in providers
@@ -526,7 +527,7 @@ function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest
 
             @info "Fetched $(length(provider_models)) models from $provider_id"
         catch e
-            @warn "Failed to fetch models from $provider_id" error=e
+            @debug "Failed to fetch models from $provider_id" error=e
         end
     end
 
@@ -991,20 +992,60 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
     return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
 end
 
-function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core", bootstrap_config::Bootstrap.BootstrapConfig=Bootstrap.BootstrapConfig())
+function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core", 
+                    enable_bootstrap::Bool=false, enable_peer::Bool=false,
+                    p2p_provider::String="peercompute", use_both::Bool=false)
     println("="^60)
     println("FlootyCore Server")
     println("="^60)
     
-    # Start bootstrap node if enabled
-    if bootstrap_config.enable
-        bootstrap_node = Bootstrap.start_bootstrap(bootstrap_config)
-        if bootstrap_node !== nothing
-            println("Bootstrap node:   ENABLED")
-            println("Bootstrap addrs:  $(join(Bootstrap.get_multiaddresses(), ", ")[1:min(80, length(join(Bootstrap.get_multiaddresses(), ", ")))])")
-        else
-            println("Bootstrap node:   FAILED")
+    # ── Start P2P Provider(s) ──
+    # --bootstrap: starts bootstrap node + peer (provider/host mode)
+    # --peer: starts peer only (discovers existing bootstrap)
+    # p2p_provider: "peercompute" (Go), "barelibp2p" (Julia), or "both"
+    if enable_bootstrap || enable_peer
+        # 1. Start PeerCompute (Go) if requested
+        if p2p_provider in ["peercompute", "both"] || use_both
+            try
+                pc = FlootyAbstract.create_provider_instance(:peercompute;
+                    config=Dict{Symbol,Any}(:bootstrap_node => enable_bootstrap))
+                started = start_provider(pc)
+                
+                if started
+                    println("PeerCompute [Go]: ENABLED ($(enable_bootstrap ? "bootstrap+peer" : "peer"))")
+                else
+                    println("PeerCompute [Go]: FAILED")
+                end
+            catch e
+                println("PeerCompute [Go]: ERROR ($e)")
+            end
         end
+        
+        # 2. Start BareLibP2P (Julia) if requested
+        if p2p_provider in ["barelibp2p", "julia"] || use_both
+            try
+                # Use different ports to avoid conflict with Go provider
+                bl_p2p_port = get(ENV, "BARELIBP2P_P2P_PORT", use_both ? "4003" : "4001")
+                bl_api_port = get(ENV, "BARELIBP2P_API_PORT", use_both ? "5003" : "5001")
+                
+                bl = FlootyAbstract.create_provider_instance(:barelibp2p;
+                    config=Dict{Symbol,Any}(
+                        :bootstrap_node => enable_bootstrap,
+                        :p2p_port => parse(Int, bl_p2p_port),
+                        :api_port => parse(Int, bl_api_port)
+                    ))
+                started = start_provider(bl)
+                
+                if started
+                    println("BareLibP2P [Julia]: ENABLED ($(enable_bootstrap ? "bootstrap+peer" : "peer"), port=$bl_p2p_port)")
+                else
+                    println("BareLibP2P [Julia]: FAILED")
+                end
+            catch e
+                println("BareLibP2P [Julia]: ERROR ($e)")
+            end
+        end
+        
         println("-"^60)
     end
     
@@ -1060,9 +1101,31 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
             rethrow()
         end
     finally
+        # ── Stop P2P Providers ──
+        # Stop PeerCompute (Go) if running
+        try
+            pc = FlootyStreams.GLOBAL_PROVIDER[]
+            if pc !== nothing && pc.node_running
+                stop_provider(pc)
+                println("PeerCompute [Go]: Stopped")
+            end
+        catch e
+            @warn "Error stopping PeerCompute [Go]" error=e
+        end
+        
+        # Stop BareLibP2P (Julia) if running
+        try
+            bl = FlootyStreams.GLOBAL_BARELIBP2P_PROVIDER[]
+            if bl !== nothing && bl.node_running
+                FlootyStreams.stop_provider(bl)
+                println("BareLibP2P [Julia]: Stopped")
+            end
+        catch e
+            @warn "Error stopping BareLibP2P [Julia]" error=e
+        end
+        
         stop_server!(server)
         NamedPorts.remove_route!(store, name)
-        Bootstrap.stop_bootstrap()
         println("Server stopped.")
     end
 end
@@ -1077,9 +1140,8 @@ function (@main)(ARGS)
         println("  --host HOST         Bind address (default: 0.0.0.0)")
         println("  --port PORT         Port number (default: 8081)")
         println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
-        println("  --bootstrap         Start PeerCompute bootstrap node")
-        println("  --bootstrap-p2p NAME    Bootstrap P2P named port (default: flooty-bootstrap-p2p)")
-        println("  --bootstrap-api NAME    Bootstrap API named port (default: flooty-bootstrap-api)")
+        println("  --bootstrap         Start PeerCompute as bootstrap + peer (provider)")
+        println("  --peer              Start PeerCompute as peer only (discovers bootstrap)")
         println("  --help, -h          Show this help")
         return
     end
@@ -1088,8 +1150,7 @@ function (@main)(ARGS)
     port = 8081
     log_level = "info"
     bootstrap_enable = false
-    bootstrap_p2p_name = "flooty-bootstrap-p2p"
-    bootstrap_api_name = "flooty-bootstrap-api"
+    peer_enable = false
 
     i = 1
     while i <= length(ARGS)
@@ -1105,12 +1166,9 @@ function (@main)(ARGS)
         elseif ARGS[i] == "--bootstrap"
             bootstrap_enable = true
             i += 1
-        elseif ARGS[i] == "--bootstrap-port" && i + 1 <= length(ARGS)
-            bootstrap_p2p_name = ARGS[i+1]
-            i += 2
-        elseif ARGS[i] == "--bootstrap-api" && i + 1 <= length(ARGS)
-            bootstrap_api_name = ARGS[i+1]
-            i += 2
+        elseif ARGS[i] == "--peer"
+            peer_enable = true
+            i += 1
         elseif ARGS[i] == "--help" || ARGS[i] == "-h"
             println("FlootyCore Server")
             println()
@@ -1120,9 +1178,8 @@ function (@main)(ARGS)
             println("  --host HOST         Bind address (default: 0.0.0.0)")
             println("  --port PORT         Port number (default: 8081)")
             println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
-            println("  --bootstrap         Start PeerCompute bootstrap node")
-            println("  --bootstrap-p2p NAME    Bootstrap P2P named port (default: flooty-bootstrap-p2p)")
-            println("  --bootstrap-api NAME    Bootstrap API named port (default: flooty-bootstrap-api)")
+            println("  --bootstrap         Start PeerCompute as bootstrap + peer (provider)")
+            println("  --peer              Start PeerCompute as peer only (discovers bootstrap)")
             println("  --help, -h          Show this help")
             return
         else
@@ -1137,11 +1194,7 @@ function (@main)(ARGS)
     )
     Base.CoreLogging.global_logger(Base.CoreLogging.ConsoleLogger(stderr, level))
 
-    run_server(host=host, port=port, bootstrap_config=Bootstrap.BootstrapConfig(
-        enable=bootstrap_enable,
-        p2p_named_port=bootstrap_p2p_name,
-        api_named_port=bootstrap_api_name
-    ))
+    run_server(host=host, port=port, enable_bootstrap=bootstrap_enable, enable_peer=peer_enable)
 end
 
 end # module FlootyCore

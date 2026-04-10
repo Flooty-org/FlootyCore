@@ -1,0 +1,73 @@
+--- a/src/FlootyCore.jl
++++ b/src/FlootyCore.jl
+@@ -994,7 +994,8 @@ end
+ 
+ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core", 
+-                    enable_bootstrap::Bool=false, enable_peer::Bool=false)
++                    enable_bootstrap::Bool=false, enable_peer::Bool=false,
++                    use_barelibp2p::Bool=false, use_both_providers::Bool=false)
+     println("="^60)
+     println("FlootyCore Server")
+     println("="^60)
+@@ -1003,16 +1004,47 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flo
+     # --bootstrap: starts bootstrap node + peer (this is the provider/host)
+     # --peer: starts peer only (discovers existing bootstrap via local discovery)
+     if enable_bootstrap || enable_peer
++        # Start original PeerCompute (Go-based)
+         try
+             pc = FlootyAbstract.create_provider_instance(:peercompute;
+                 config=Dict{Symbol,Any}(:bootstrap_node => enable_bootstrap))
+             started = start_provider(pc)
+             
+             if started
+-                println("PeerCompute:      ENABLED ($(enable_bootstrap ? "bootstrap+peer" : "peer"))")
++                println("PeerCompute:      ENABLED [Go] ($(enable_bootstrap ? "bootstrap+peer" : "peer"))")
+             else
+                 println("PeerCompute:      FAILED")
+             end
+         catch e
+             println("PeerCompute:      ERROR ($e)")
+         end
++        
++        # Also start BareLibP2P (Julia-based) if requested
++        if use_barelibp2p || use_both_providers
++            try
++                # Use different ports to avoid conflict
++                bl_port = get(ENV, "BARELIBP2P_PORT", "4003")
++                bl_api = get(ENV, "BARELIBP2P_API_PORT", "5003")
++                
++                bl = FlootyAbstract.create_provider_instance(:barelibp2p;
++                    config=Dict{Symbol,Any}(
++                        :bootstrap_node => enable_bootstrap,
++                        :p2p_port => parse(Int, bl_port),
++                        :api_port => parse(Int, bl_api)
++                    ))
++                started = start_provider(bl)
++                
++                if started
++                    println("BareLibP2P:       ENABLED [Julia] ($(enable_bootstrap ? "bootstrap+peer" : "peer"), port=$bl_port)")
++                else
++                    println("BareLibP2P:       FAILED")
++                end
++            catch e
++                println("BareLibP2P:       ERROR ($e)")
++            end
++        end
+         println("-"^60)
+     end
+ 
+@@ -1095,8 +1127,12 @@ function (@main)(ARGS)
+         println("Options:")
+         println("  --host HOST         Bind address (default: 0.0.0.0)")
+         println("  --port PORT         Port number (default: 8081)")
+-        println("  --bootstrap         Start PeerCompute as bootstrap + peer (provider)")
+-        println("  --peer              Start PeerCompute as peer only (discovers bootstrap)")
++        println("  --bootstrap         Start P2P provider as bootstrap + peer")
++        println("  --peer              Start P2P provider as peer only")
++        println("  --use-barelibp2p    Use BareLibP2P (Julia) instead of PeerCompute (Go)")
++        println("  --use-both          Use BOTH providers side-by-side (testing/comparison)")
++        println("  --p2p-port PORT     P2P port (default: 4001)")
++        println("  --p2p-api-port PORT P2P API port (default: 5001)")
+         println("  --help, -h          Show this help")
+         return
+     end

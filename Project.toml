@@ -9,12 +9,12 @@ FlootyAbstract = "cebe1fc3-b0aa-42c6-ad50-daf6444249a8"
 FlootyAgents = "95131ab9-a123-4051-ae3d-83b8b4e06cf9"
 FlootyBase = "d7457f72-71a4-4f9c-bcc7-a89b19590879"
 FlootySessions = "963c42d5-230d-4615-aa6e-0698ef3b700d"
+FlootyStreams = "6174e9c5-3b68-4377-bc3a-426e3f12d78b"
 FlootyWebSockets = "8d9f2a1c-7e3b-4c5d-a6b7-8c9d0e1f2a3b"
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
 JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 NamedPorts = "e0f0ccce-b71f-4aa2-813c-7b03f6beb6e8"
-PeerCompute = "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
@@ -22,9 +22,9 @@ UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 FlootyAbstract = {path = "../FlootyAbstract"}
 FlootyAgents = {path = "../FlootyAgents"}
 FlootyBase = {path = "../FlootyBase"}
+FlootyStreams = {path = "../FlootyStreams"}
 FlootyWebSockets = {path = "../FlootyWebSockets"}
 NamedPorts = {path = "/Users/arhik/.julia/dev/NamedPorts"}
-PeerCompute = {path = "../PeerCompute"}
 
 [compat]
 Dates = "1.11.0"
