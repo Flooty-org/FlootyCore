@@ -239,55 +239,44 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
 
         @info "handle_send_message: Sending message to agent" content=req.content model=agent.model tools_count=length(agent.tools) attachments_count=isa(req.attachments, Vector) ? length(req.attachments) : 0
 
-        # Add user message via FlootyAgents chat
-        # Use auto_tools=false to allow client to control tool execution
-        result = try
-            # Check if we have attachments
-            if isa(req.attachments, Vector) && !isempty(req.attachments)
-                # Create attachments from request data
-                prov = provider(agent)
-                attachment_paths = String[]
-                mime_types = String[]
-                for att_info in req.attachments
-                    if haskey(att_info, "path")
-                        push!(attachment_paths, att_info["path"])
-                        push!(mime_types, get(att_info, "mime", ""))
+        # Run chat + streaming asynchronously so we don't block the WebSocket handler
+        # (prevents connection timeout for long LLM calls)
+        @async begin
+            try
+                result = if isa(req.attachments, Vector) && !isempty(req.attachments)
+                    prov = provider(agent)
+                    attachment_paths = String[]
+                    mime_types = String[]
+                    for att_info in req.attachments
+                        if haskey(att_info, "path")
+                            push!(attachment_paths, att_info["path"])
+                            push!(mime_types, get(att_info, "mime", ""))
+                        end
                     end
+                    attachments = FlootyAbstract.create_attachments(prov, attachment_paths, mime_types)
+                    FlootyAbstract.chat(agent, req.content, attachments; stream=false, auto_tools=false)
+                else
+                    FlootyAbstract.chat(agent, req.content; stream=false, auto_tools=false)
                 end
-                attachments = FlootyAbstract.create_attachments(prov, attachment_paths, mime_types)
-                FlootyAbstract.chat(agent, req.content, attachments; stream=false, auto_tools=false)
-            else
-                FlootyAbstract.chat(agent, req.content; stream=false, auto_tools=false)
-            end
-        catch e
-            # Add error as a tool message to agent's context (shows in red in TUI)
-            error_msg = "Error: $(sprint(showerror, e))"
-            @error "handle_send_message: chat failed" error=error_msg
-            prov = provider(agent)
-            error_tool_msg = create_message(prov, "tool", error_msg)
-            FlootyAbstract.add_message!(agent.context, error_tool_msg)
-            nothing
-        end
 
-        @info "handle_send_message: Got result from chat" result_type=typeof(result) has_result=(result !== nothing)
+                @info "handle_send_message: chat complete" has_result=(result !== nothing)
 
-        if result !== nothing && response_has_tool_calls(result)
-            msg = response_message(result)
-            msg_tool_calls = tool_calls(msg)
-            @info "handle_send_message: Message has tool_calls" tool_calls=(msg_tool_calls !== nothing && !isempty(msg_tool_calls)) tool_calls_count=(msg_tool_calls === nothing ? 0 : length(msg_tool_calls))
-
-            messages = get_messages(agent.context)
-            if isempty(messages) || role(last(messages)) != "assistant" || content(last(messages)) != content(msg)
-                @info "handle_send_message: Adding assistant message with tool_calls to context"
-                FlootyAbstract.add_message!(agent.context, msg)
+                if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
+                    _stream_response(model, session, agent, model)
+                end
+            catch e
+                @error "handle_send_message: chat failed" error=e
+                prov = provider(agent)
+                error_tool_msg = create_message(prov, "tool", "Error: $(sprint(showerror, e))")
+                FlootyAbstract.add_message!(agent.context, error_tool_msg)
+                # Broadcast stream-complete so all clients know we're done
+                if model.active_server !== nothing && !isempty(model.active_server.connections)
+                    broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), "", now()))
+                end
             end
         end
 
-        # Only trigger streaming if we got a valid result
-        if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
-            @async _stream_response(model, session, agent, model)
-        end
-
+        # Return ack immediately so the WebSocket handler is freed
         return MessageAckResponse("message_ack", string(session.id), now())
     catch e
         return ErrorResponse("error", "invalid_session_id", "Invalid session ID: $(e)", now())
@@ -500,15 +489,33 @@ end
 function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest)
     all_models = ModelInfo[]
 
-    # Define providers to query with their configs
+    # Define providers to query
+    # Only query P2P providers if they're actually running
     providers = [
         (:ollama, Dict{Symbol,Any}(:baseURL => "http://localhost:11434")),
         (:openai, Dict{Symbol,Any}(:baseURL => "https://api.openai.com/v1", :apiKey => get(ENV, "OPENAI_API_KEY", ""))),
         (:chutes, Dict{Symbol,Any}(:baseURL => "https://llm.chutes.ai", :apiKey => get(ENV, "CHUTES_API_TOKEN", ""))),
-        (:peercompute, Dict{Symbol,Any}()),
     ]
+    
+    # Add PeerCompute only if it's running
+    pc = FlootyStreams.GLOBAL_PROVIDER[]
+    if pc !== nothing && pc.node_running
+        push!(providers, (:peercompute, Dict{Symbol,Any}()))
+        @info "Including PeerCompute in model discovery"
+    end
+    
+    # Add BareLibP2P only if it's running
+    bl = FlootyStreams.GLOBAL_BARELIBP2P_PROVIDER[]
+    @info "Checking BareLibP2P" provider_exists=(bl !== nothing) node_running=(bl !== nothing ? bl.node_running : false)
+    if bl !== nothing && bl.node_running
+        push!(providers, (:barelibp2p, Dict{Symbol,Any}()))
+        @info "Including BareLibP2P in model discovery"
+    end
+
+    @info "Providers to query" providers=[p[1] for p in providers]
 
     for (provider_id, config) in providers
+        @info "Querying provider" provider=provider_id
         try
             # Skip if API key required but not set
             if provider_id in [:openai, :chutes] && isempty(get(config, :apiKey, ""))
@@ -518,16 +525,18 @@ function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest
 
             # Fetch models from provider
             provider_models = list_provider_models(provider_id, config)
+            @info "Raw models from $provider_id" count=length(provider_models) types=[typeof(m) for m in provider_models]
 
             # Convert to ModelInfo list
             for model in provider_models
                 model_name_val = FlootyAbstract.model_name(model)
+                @debug "Converting model" name=model_name_val type=typeof(model)
                 push!(all_models, ModelInfo(model_name_val, string(provider_id)))
             end
 
             @info "Fetched $(length(provider_models)) models from $provider_id"
         catch e
-            @debug "Failed to fetch models from $provider_id" error=e
+            @error "Failed to fetch models from $provider_id" error=e
         end
     end
 
@@ -542,6 +551,9 @@ function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest
             ModelInfo("moonshotai/Kimi-K2.5-TEE", "chutes"),
             ModelInfo("gpt-4", "openai"),
             ModelInfo("gpt-4-turbo", "openai"),
+            ModelInfo("llama3:8b", "barelibp2p"),
+            ModelInfo("qwen2.5:7b", "barelibp2p"),
+            ModelInfo("mistral:7b", "barelibp2p"),
         ]
     end
 
@@ -566,6 +578,16 @@ function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, mo
         agent.model = req.model
         provider_id = Symbol(req.provider)
         agent.provider = FlootyAbstract.create_provider_instance(Val(provider_id))
+        
+        # Store original provider type for BareLibP2P models
+        # Format: "model_name:original_provider" or just track separately
+        if provider_id == :barelibp2p
+            # For now, we need to look up the original provider from the model list
+            # This is a workaround - ideally the UI would send both
+            session.metadata["barelibp2p_model"] = req.model
+            @info "Set BareLibP2P model" model=req.model original_provider="unknown - will be looked up"
+        end
+        
         @info "Set model to $(req.model) with provider $(req.provider)"
     end
 
@@ -676,6 +698,21 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
         return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Agent not found", now())
     end
 
+    # ── Helper: broadcast to OTHER clients but NOT the requesting one ──
+    # The requesting client already receives the return value via handle_client!.
+    # Broadcasting to it too causes duplicate events that corrupt the client queue.
+    requesting_conn_id = handler.current_connection !== nothing ? handler.current_connection.id : nothing
+
+    function broadcast_to_others(msg)
+        if model.active_server !== nothing && !isempty(model.active_server.connections)
+            for (cid, conn) in model.active_server.connections
+                if cid != requesting_conn_id
+                    try FlootyAbstract.send_message(conn, msg) catch _ end
+                end
+            end
+        end
+    end
+
     if req.execute
         tool_name = current_tool["tool_name"]
         args = current_tool["arguments"]
@@ -689,27 +726,24 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             tool_content = "\$ $tool_name $args_str\n$output"
 
             prov = provider(agent)
-            tool_msg = create_message(prov, "tool", tool_content)
+            tool_msg = create_message(prov, "tool", tool_content; tool_name=tool_name)
             FlootyAbstract.add_message!(agent.context, tool_msg)
 
             # Increment index and check for more tools
             session.metadata["current_tool_index"] = current_idx + 1
             @info "handle_execute_tool: Advanced to index" new_idx=(current_idx + 1) total_pending=length(pending_tools)
 
-            # Broadcast current tool executed FIRST (before potentially sending next tool)
-            # This ensures proper event ordering: complete current -> then send next
+            # Build the ToolExecutedResponse (returned directly to requesting client)
             exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, result.success, output, now())
-            @info "Broadcasting ToolExecutedResponse" tool_call_id=req.tool_call_id[1:min(8,length(req.tool_call_id))] success=result.success
-            if model.active_server !== nothing && !isempty(model.active_server.connections)
-                broadcast_message(model, exec_event)
-                @info "ToolExecutedResponse broadcast complete"
-            end
+
+            # Broadcast tool_executed to OTHER clients only (requesting client gets it via return value)
+            @info "Broadcasting ToolExecutedResponse to other clients" tool_call_id=req.tool_call_id[1:min(8,length(req.tool_call_id))] success=result.success
+            broadcast_to_others(exec_event)
 
             # Send next tool call if available, otherwise continue chat
             if current_idx + 1 <= length(pending_tools)
                 next_tool = pending_tools[current_idx + 1]
                 @info "Preparing next tool call" next_tool_name=next_tool["tool_name"] next_tool_id=next_tool["tool_call_id"][1:min(8,length(next_tool["tool_call_id"]))]
-                # Add system message for next tool (like tui.jl)
                 _add_tool_request_message!(agent, next_tool["tool_name"], next_tool["arguments"])
                 tool_event = ToolCallEvent(
                     "tool_call",
@@ -719,12 +753,10 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                     Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
                     now()
                 )
-                @info "Broadcasting next ToolCallEvent" tool_name=next_tool["tool_name"] tool_call_id=next_tool["tool_call_id"][1:min(8,length(next_tool["tool_call_id"]))] session_id=string(session.id)[1:min(8,length(string(session.id)))]
+                # Broadcast next tool_call to ALL clients (important: all clients need to see it)
                 broadcast_message(model, tool_event)
                 @info "handle_execute_tool: Broadcast complete for $(next_tool["tool_name"])"
             else
-                # All tools done, continue chat asynchronously
-                # Return immediately so user sees tool result, then get LLM response in background
                 @async _continue_after_tool(model, session, agent, model)
             end
 
@@ -732,31 +764,25 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
         catch e
             error_msg = "Tool execution failed: $e"
             prov = provider(agent)
-            error_tool_msg = create_message(prov, "tool", error_msg)
+            error_tool_msg = create_message(prov, "tool", error_msg; tool_name=tool_name)
             FlootyAbstract.add_message!(agent.context, error_tool_msg)
 
-            # Still increment index and continue with next tool
             session.metadata["current_tool_index"] = current_idx + 1
 
-            # Broadcast tool executed FIRST (error case), then next tool if available
             exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, error_msg, now())
-            if model.active_server !== nothing && !isempty(model.active_server.connections)
-                broadcast_message(model, exec_event)
-            end
+            broadcast_to_others(exec_event)
 
             if current_idx + 1 <= length(pending_tools)
                 next_tool = pending_tools[current_idx + 1]
-                if model.active_server !== nothing && !isempty(model.active_server.connections)
-                    tool_event = ToolCallEvent(
-                        "tool_call",
-                        string(session.id),
-                        next_tool["tool_call_id"],
-                        next_tool["tool_name"],
-                        Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
-                        now()
-                    )
-                    broadcast_message(model, tool_event)
-                end
+                tool_event = ToolCallEvent(
+                    "tool_call",
+                    string(session.id),
+                    next_tool["tool_call_id"],
+                    next_tool["tool_name"],
+                    Dict{String,String}(k => string(v) for (k, v) in next_tool["arguments"]),
+                    now()
+                )
+                broadcast_message(model, tool_event)
             else
                 _continue_after_tool(model, session, agent, model)
             end
@@ -764,60 +790,46 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             return exec_event
         end
     else
-        # User denied tool execution or wants to do something else
+        # ── User denied tool execution or wants to do something else ──
         prov = provider(agent)
         
-        # Check if user provided alternative input ("do something else")
         alternative_input = get(req.arguments, "alternative_input", "")
         isempty_alternative = isempty(strip(alternative_input))
         
         if isempty_alternative
-            # Standard denial - just skip this tool
             skip_content = "\$ $(current_tool["tool_name"])\n[User cancelled tool execution]"
-            skip_msg = create_message(prov, "tool", skip_content)
+            skip_msg = create_message(prov, "tool", skip_content; tool_name=current_tool["tool_name"])
             FlootyAbstract.add_message!(agent.context, skip_msg)
             
             @info "handle_execute_tool: User denied tool, clearing remaining tools"
-        else            # User provided alternative - clear all remaining tools and use their input
+        else
             skip_content = "\$ $(current_tool["tool_name"])\n[User chose alternative: $alternative_input]"
-            skip_msg = create_message(prov, "tool", skip_content)
+            skip_msg = create_message(prov, "tool", skip_content; tool_name=current_tool["tool_name"])
             FlootyAbstract.add_message!(agent.context, skip_msg)
             
-            # Clear all remaining pending tools - we're taking a different path
             session.metadata["pending_tool_calls"] = Dict{String,Any}[]
             session.metadata["current_tool_index"] = 0
             
-            # Add user's alternative message as a user message
             user_msg = create_message(prov, "user", alternative_input)
             FlootyAbstract.add_message!(agent.context, user_msg)
             
             @info "handle_execute_tool: User chose alternative, cleared all tools" alternative=alternative_input
             
-            # Broadcast tool executed
             exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Alternative chosen: $(first(alternative_input, 50))...", now())
-            if model.active_server !== nothing && !isempty(model.active_server.connections)
-                broadcast_message(model, exec_event)
-            end
+            broadcast_to_others(exec_event)
             
-            # Continue with LLM using alternative input (async)
             @async _continue_after_tool(model, session, agent, model)
             
             return exec_event
         end
 
-        # Increment index and check for more tools (standard denial path)
         session.metadata["current_tool_index"] = current_idx + 1
 
-        # Broadcast tool executed for the denied tool
         exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Cancelled by user", now())
-        if model.active_server !== nothing && !isempty(model.active_server.connections)
-            broadcast_message(model, exec_event)
-        end
+        broadcast_to_others(exec_event)
 
-        # If standard denial with no alternative, clear remaining tools and stop
         if current_idx + 1 <= length(pending_tools)
             @info "handle_execute_tool: Clearing $(length(pending_tools) - current_idx) remaining tools due to denial"
-            # Clear remaining pending tools
             session.metadata["pending_tool_calls"] = Dict{String,Any}[]
             session.metadata["current_tool_index"] = 0
         end
@@ -892,19 +904,44 @@ end
 
 function _continue_after_tool(model::CoreModel, session::Session, agent, model_ref::CoreModel)
     try
-        # Continue conversation with LLM
-        # Capture the response and check for more tool calls (like tui.jl)
-        response = FlootyAbstract.chat(agent, ""; stream=false, auto_tools=false)
+        # Continue conversation with LLM - call chat_stream directly to avoid
+        # injecting an empty user message into the context.
+        # The context already has: user msg → assistant (tool_calls) → tool results
+        # Ollama expects this exact sequence, not a spurious empty user message.
+        messages = get_messages(agent.context)
+        response = FlootyAbstract.chat_stream(provider(agent), agent.model, messages,
+                                               false, nothing, nothing, agent.tools)
 
-        @info "_continue_after_tool: chat returned" response_type=typeof(response)
+        # Handle streaming response (Channel) - shouldn't happen with stream=false
+        if response isa Channel
+            @warn "_continue_after_tool: Unexpected streaming response, converting to non-streaming"
+            collected = []
+            for chunk in response
+                push!(collected, chunk)
+            end
+            response = isempty(collected) ? nothing : last(collected)
+        end
 
-        if response !== nothing && response_has_tool_calls(response)
-            tcs = tool_calls(response_message(response))
-            @info "_continue_after_tool: checking for more tool calls" has_tool_calls=(tcs !== nothing && !isempty(tcs))
+        if response === nothing || response isa AbstractFlootyError
+            @warn "_continue_after_tool: No valid response from LLM" response=response
+            broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), "", now()))
+            return
+        end
+
+        # Add the assistant response message to context (normally done by _do_chat)
+        resp_msg = response_message(response)
+        msg_content = content(resp_msg)
+        has_tc = response_has_tool_calls(response)
+        if (msg_content !== nothing && !isempty(msg_content)) || has_tc
+            FlootyAbstract.add_message!(agent.context, resp_msg)
+            @info "_continue_after_tool: Added assistant response to context" has_content=(msg_content !== nothing && !isempty(msg_content)) has_tool_calls=has_tc
+        end
+
+        if has_tc
+            tcs = tool_calls(resp_msg)
+            @info "_continue_after_tool: More tool calls detected, processing..." tool_calls_count=(tcs === nothing ? 0 : length(tcs))
 
             if tcs !== nothing && !isempty(tcs)
-                @info "_continue_after_tool: More tool calls detected, processing..."
-
                 pending_tools = Dict{String,Any}[]
                 for tc in tcs
                     tool_call_id = string(uuid4())
@@ -940,14 +977,7 @@ function _continue_after_tool(model::CoreModel, session::Session, agent, model_r
             end
         end
 
-        # No more tool calls - send the response to all clients
-        messages = get_messages(agent.context)
-        if isempty(messages)
-            return
-        end
-
-        last_msg = last(messages)
-        msg_content = content(last_msg)
+        # No more tool calls - stream the response content
         msg_content = msg_content === nothing ? "" : msg_content
 
         broadcast_message(model, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
@@ -957,7 +987,7 @@ function _continue_after_tool(model::CoreModel, session::Session, agent, model_r
         @error "_continue_after_tool error" error=e
         error_msg = "Error after tool: $e"
         if model.active_server !== nothing && !isempty(model.active_server.connections)
-            FlootyAbstract.send_message(model, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
+            broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
         end
     end
 end
@@ -978,17 +1008,30 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
         return ErrorResponse("error", "invalid_index", "Message index out of range: $idx", now())
     end
 
-    # Truncate history
+    # Truncate history up to the edited message
     resize!(agent.context.messages, idx - 1)
 
-    # Add edited message and regenerate
-    FlootyAbstract.chat(agent, req.new_content; stream=false, auto_tools=false)
-
-    # Trigger streaming
-    if model.active_server !== nothing && !isempty(model.active_server.connections)
-        @async _stream_response(model, session, agent, model)
+    # Run chat + streaming asynchronously so we don't block the WebSocket handler
+    @async begin
+        try
+            result = FlootyAbstract.chat(agent, req.new_content; stream=false, auto_tools=false)
+            @info "handle_edit_and_regenerate: chat complete" has_result=(result !== nothing)
+            if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
+                _stream_response(model, session, agent, model)
+            end
+        catch e
+            @error "handle_edit_and_regenerate: chat failed" error=e
+            prov = provider(agent)
+            error_tool_msg = create_message(prov, "tool", "Edit-and-regenerate failed: $e")
+            FlootyAbstract.add_message!(agent.context, error_tool_msg)
+            # Broadcast error so all clients see it
+            if model.active_server !== nothing && !isempty(model.active_server.connections)
+                broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), "", now()))
+            end
+        end
     end
 
+    # Return immediately so the WebSocket handler is freed
     return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
 end
 
@@ -1028,16 +1071,20 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
                 bl_p2p_port = get(ENV, "BARELIBP2P_P2P_PORT", use_both ? "4003" : "4001")
                 bl_api_port = get(ENV, "BARELIBP2P_API_PORT", use_both ? "5003" : "5001")
                 
+                # Bootstrap mode: also create local OllamaProvider to serve models
+                local_provider = enable_bootstrap ? OllamaProvider() : nothing
+                
                 bl = FlootyAbstract.create_provider_instance(:barelibp2p;
                     config=Dict{Symbol,Any}(
                         :bootstrap_node => enable_bootstrap,
                         :p2p_port => parse(Int, bl_p2p_port),
-                        :api_port => parse(Int, bl_api_port)
+                        :api_port => parse(Int, bl_api_port),
+                        :local_provider => local_provider
                     ))
                 started = start_provider(bl)
                 
                 if started
-                    println("BareLibP2P [Julia]: ENABLED ($(enable_bootstrap ? "bootstrap+peer" : "peer"), port=$bl_p2p_port)")
+                    println("BareLibP2P [Julia]: ENABLED ($(enable_bootstrap ? "bootstrap+peer+server" : "peer"), port=$bl_p2p_port)")
                 else
                     println("BareLibP2P [Julia]: FAILED")
                 end
@@ -1151,6 +1198,8 @@ function (@main)(ARGS)
     log_level = "info"
     bootstrap_enable = false
     peer_enable = false
+    p2p_provider = "peercompute"
+    use_both = false
 
     i = 1
     while i <= length(ARGS)
@@ -1169,18 +1218,33 @@ function (@main)(ARGS)
         elseif ARGS[i] == "--peer"
             peer_enable = true
             i += 1
+        elseif ARGS[i] == "--p2p-provider" && i + 1 <= length(ARGS)
+            p2p_provider = ARGS[i+1]
+            i += 2
+        elseif ARGS[i] == "--use-both"
+            use_both = true
+            i += 1
+        elseif ARGS[i] == "--barelibp2p"
+            p2p_provider = "barelibp2p"
+            i += 1
         elseif ARGS[i] == "--help" || ARGS[i] == "-h"
             println("FlootyCore Server")
             println()
             println("Usage: julia -m FlootyCore [options]")
             println()
             println("Options:")
-            println("  --host HOST         Bind address (default: 0.0.0.0)")
-            println("  --port PORT         Port number (default: 8081)")
-            println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
-            println("  --bootstrap         Start PeerCompute as bootstrap + peer (provider)")
-            println("  --peer              Start PeerCompute as peer only (discovers bootstrap)")
-            println("  --help, -h          Show this help")
+            println("  --host HOST              Bind address (default: 0.0.0.0)")
+            println("  --port PORT              Port number (default: 8081)")
+            println("  --log-level LEVEL        Logging level: debug, info, warn, error (default: info)")
+            println()
+            println("P2P Provider Options:")
+            println("  --bootstrap              Start P2P provider as bootstrap + peer (provider node)")
+            println("  --peer                   Start P2P provider as peer only (discovers bootstrap)")
+            println("  --p2p-provider NAME      P2P provider: peercompute, barelibp2p (default: peercompute)")
+            println("  --barelibp2p             Shortcut for --p2p-provider barelibp2p")
+            println("  --use-both               Use both PeerCompute [Go] and BareLibP2P [Julia] providers")
+            println()
+            println("  --help, -h               Show this help")
             return
         else
             i += 1
@@ -1194,7 +1258,20 @@ function (@main)(ARGS)
     )
     Base.CoreLogging.global_logger(Base.CoreLogging.ConsoleLogger(stderr, level))
 
-    run_server(host=host, port=port, enable_bootstrap=bootstrap_enable, enable_peer=peer_enable)
+    # Validate p2p_provider
+    if !(p2p_provider in ["peercompute", "barelibp2p", "julia"])
+        @warn "Unknown p2p-provider: $p2p_provider, using 'peercompute'"
+        p2p_provider = "peercompute"
+    end
+    
+    # Normalize 'julia' to 'barelibp2p'
+    if p2p_provider == "julia"
+        p2p_provider = "barelibp2p"
+    end
+
+    run_server(host=host, port=port, 
+               enable_bootstrap=bootstrap_enable, enable_peer=peer_enable,
+               p2p_provider=p2p_provider, use_both=use_both)
 end
 
 end # module FlootyCore
