@@ -98,7 +98,7 @@ function _dispatch_request(handler::CoreProtocolHandler, msg::FlootyAbstract.Abs
     elseif msg isa GetMessagesRequest
         return handle_get_messages(handler, msg, model)
     elseif msg isa InterruptRequest
-        return handle_interrupt(handler, msg)
+        return handle_interrupt(handler, msg, model)
     elseif msg isa PingRequest
         return handle_ping(handler, msg)
     elseif msg isa ListModelsRequest
@@ -241,7 +241,7 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
 
         # Run chat + streaming asynchronously so we don't block the WebSocket handler
         # (prevents connection timeout for long LLM calls)
-        @async begin
+        agent_task = @async begin
             try
                 result = if isa(req.attachments, Vector) && !isempty(req.attachments)
                     prov = provider(agent)
@@ -275,6 +275,9 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
                 end
             end
         end
+
+        # Store the task so it can be interrupted
+        session.metadata["agent_task"] = agent_task
 
         # Return ack immediately so the WebSocket handler is freed
         return MessageAckResponse("message_ack", string(session.id), now())
@@ -409,7 +412,23 @@ function handle_get_messages(handler::CoreProtocolHandler, req::GetMessagesReque
     end
 end
 
-function handle_interrupt(handler::CoreProtocolHandler, req::InterruptRequest)
+function handle_interrupt(handler::CoreProtocolHandler, req::InterruptRequest, model::CoreModel)
+    # Cancel any running agent task for the active session
+    session = get_active_session(model.manager)
+    if session !== nothing
+        task = get(session.metadata, "agent_task", nothing)
+        if task !== nothing && !istaskdone(task) && !istaskfailed(task)
+            try
+                schedule(task, InterruptException())
+                @info "handle_interrupt: cancelled agent task"
+            catch e
+                @warn "handle_interrupt: failed to cancel task" error=e
+            end
+        end
+        # Clear pending tools
+        session.metadata["pending_tool_calls"] = Dict{String,Any}[]
+        session.metadata["current_tool_index"] = 0
+    end
     return InterruptedResponse("interrupted", now())
 end
 
@@ -1012,7 +1031,7 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
     resize!(agent.context.messages, idx - 1)
 
     # Run chat + streaming asynchronously so we don't block the WebSocket handler
-    @async begin
+    agent_task = @async begin
         try
             result = FlootyAbstract.chat(agent, req.new_content; stream=false, auto_tools=false)
             @info "handle_edit_and_regenerate: chat complete" has_result=(result !== nothing)
@@ -1024,12 +1043,14 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
             prov = provider(agent)
             error_tool_msg = create_message(prov, "tool", "Edit-and-regenerate failed: $e")
             FlootyAbstract.add_message!(agent.context, error_tool_msg)
-            # Broadcast error so all clients see it
             if model.active_server !== nothing && !isempty(model.active_server.connections)
                 broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), "", now()))
             end
         end
     end
+
+    # Store the task so it can be interrupted
+    session.metadata["agent_task"] = agent_task
 
     # Return immediately so the WebSocket handler is freed
     return EditAndRegenerateResponse("edit_and_regenerate_complete", req.session_id, idx, now())
