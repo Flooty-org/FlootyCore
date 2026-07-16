@@ -1058,7 +1058,8 @@ end
 
 function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core", 
                     enable_bootstrap::Bool=false, enable_peer::Bool=false,
-                    p2p_provider::String="peercompute", use_both::Bool=false)
+                    p2p_provider::String="peercompute", use_both::Bool=false,
+                    bootstrap_addr::String="")
     println("="^60)
     println("FlootyCore Server")
     println("="^60)
@@ -1071,8 +1072,11 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
         # 1. Start PeerCompute (Go) if requested
         if p2p_provider in ["peercompute", "both"] || use_both
             try
-                pc = FlootyAbstract.create_provider_instance(:peercompute;
-                    config=Dict{Symbol,Any}(:bootstrap_node => enable_bootstrap))
+                pc_config = Dict{Symbol,Any}(
+                    :bootstrap_node => enable_bootstrap,
+                    :bootstrap_peers => isempty(bootstrap_addr) ? String[] : [bootstrap_addr]
+                )
+                pc = FlootyAbstract.create_provider_instance(:peercompute; config=pc_config)
                 started = start_provider(pc)
                 
                 if started
@@ -1194,8 +1198,7 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
         
         stop_server!(server)
         NamedPorts.remove_route!(store, name)
-        println("Server stopped.")
-    end
+end
 end
 
 function (@main)(ARGS)
@@ -1205,15 +1208,22 @@ function (@main)(ARGS)
         println("Usage: julia -m FlootyCore [options]")
         println()
         println("Options:")
-        println("  --host HOST         Bind address (default: 0.0.0.0)")
-        println("  --port PORT         Port number (default: 8081)")
-        println("  --log-level LEVEL   Logging level: debug, info, warn, error (default: info)")
-        println("  --bootstrap         Start PeerCompute as bootstrap + peer (provider)")
-        println("  --peer              Start PeerCompute as peer only (discovers bootstrap)")
-        println("  --help, -h          Show this help")
+        println("  --host HOST              Bind address (default: 0.0.0.0)")
+        println("  --port PORT              Port number (default: 8081)")
+        println("  --log-level LEVEL        Logging level: debug, info, warn, error (default: info)")
+        println()
+        println("P2P Provider Options:")
+        println("  --bootstrap              Start P2P provider as bootstrap + peer (provider node)")
+        println("  --peer                   Start P2P provider as peer only (discovers bootstrap)")
+        println("  --bootstrap-addr ADDR    Bootstrap peer multiaddress (for --peer mode)")
+        println("  --p2p-provider NAME      P2P provider: peercompute, barelibp2p (default: peercompute)")
+        println("  --barelibp2p             Shortcut for --p2p-provider barelibp2p")
+        println("  --use-both               Use both PeerCompute [Go] and BareLibP2P [Julia] providers")
+        println()
+        println("  --help, -h               Show this help")
         return
     end
-
+    
     host = "0.0.0.0"
     port = 8081
     log_level = "info"
@@ -1221,7 +1231,8 @@ function (@main)(ARGS)
     peer_enable = false
     p2p_provider = "peercompute"
     use_both = false
-
+    bootstrap_addr = ""
+    
     i = 1
     while i <= length(ARGS)
         if ARGS[i] == "--host" && i + 1 <= length(ARGS)
@@ -1239,6 +1250,9 @@ function (@main)(ARGS)
         elseif ARGS[i] == "--peer"
             peer_enable = true
             i += 1
+        elseif ARGS[i] == "--bootstrap-addr" && i + 1 <= length(ARGS)
+            bootstrap_addr = ARGS[i+1]
+            i += 2
         elseif ARGS[i] == "--p2p-provider" && i + 1 <= length(ARGS)
             p2p_provider = ARGS[i+1]
             i += 2
@@ -1261,6 +1275,7 @@ function (@main)(ARGS)
             println("P2P Provider Options:")
             println("  --bootstrap              Start P2P provider as bootstrap + peer (provider node)")
             println("  --peer                   Start P2P provider as peer only (discovers bootstrap)")
+            println("  --bootstrap-addr ADDR    Bootstrap peer multiaddress (for --peer mode)")
             println("  --p2p-provider NAME      P2P provider: peercompute, barelibp2p (default: peercompute)")
             println("  --barelibp2p             Shortcut for --p2p-provider barelibp2p")
             println("  --use-both               Use both PeerCompute [Go] and BareLibP2P [Julia] providers")
@@ -1271,14 +1286,14 @@ function (@main)(ARGS)
             i += 1
         end
     end
-
+    
     level = get(
         Dict("debug" => Base.CoreLogging.Debug, "info" => Base.CoreLogging.Info, "warn" => Base.CoreLogging.Warn, "error" => Base.CoreLogging.Error),
         log_level,
         Base.CoreLogging.Info
     )
     Base.CoreLogging.global_logger(Base.CoreLogging.ConsoleLogger(stderr, level))
-
+    
     # Validate p2p_provider
     if !(p2p_provider in ["peercompute", "barelibp2p", "julia"])
         @warn "Unknown p2p-provider: $p2p_provider, using 'peercompute'"
@@ -1289,10 +1304,11 @@ function (@main)(ARGS)
     if p2p_provider == "julia"
         p2p_provider = "barelibp2p"
     end
-
+    
     run_server(host=host, port=port, 
                enable_bootstrap=bootstrap_enable, enable_peer=peer_enable,
-               p2p_provider=p2p_provider, use_both=use_both)
+               p2p_provider=p2p_provider, use_both=use_both,
+               bootstrap_addr=bootstrap_addr)
 end
 
 end # module FlootyCore
