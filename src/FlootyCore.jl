@@ -271,16 +271,16 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
                 end
             catch e
                 @error "handle_send_message: chat failed" error=e
+                error_msg = "Error: $(sprint(showerror, e))"
                 prov = provider(agent)
-                error_tool_msg = create_message(prov, "tool", "Error: $(sprint(showerror, e))")
+                error_tool_msg = create_message(prov, "tool", error_msg)
                 FlootyAbstract.add_message!(agent.context, error_tool_msg)
-                # Broadcast stream-complete so all clients know we're done
+                # Broadcast stream-complete with error content so all clients see the failure
                 if model.active_server !== nothing && !isempty(model.active_server.connections)
-                    broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), "", now()))
+                    broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
                 end
             end
         end
-
         # Store the task so it can be interrupted
         session.metadata["agent_task"] = agent_task
 
