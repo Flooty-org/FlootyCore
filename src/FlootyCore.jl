@@ -587,9 +587,10 @@ function handle_save_sessions(handler::CoreProtocolHandler, req::SaveSessionsReq
 end
 
 function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, model::CoreModel)
-    session = get_active_session(model.manager)
+    session_id = UUID(req.session_id)
+    session = get_session(model.manager, session_id)
     if session === nothing
-        return ErrorResponse("error", "session_not_found", "No active session", now())
+        return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
 
     agent = FlootySessions.get_active_agent(session)
@@ -615,9 +616,10 @@ function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, mo
 end
 
 function handle_delete_message(handler::CoreProtocolHandler, req::DeleteMessageRequest, model::CoreModel)
-    session = get_active_session(model.manager)
+    session_id = UUID(req.session_id)
+    session = get_session(model.manager, session_id)
     if session === nothing
-        return ErrorResponse("error", "session_not_found", "No active session", now())
+        return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
 
     agent = FlootySessions.get_active_agent(session)
@@ -638,9 +640,10 @@ function handle_delete_message(handler::CoreProtocolHandler, req::DeleteMessageR
 end
 
 function handle_edit_message(handler::CoreProtocolHandler, req::EditMessageRequest, model::CoreModel)
-    session = get_active_session(model.manager)
+    session_id = UUID(req.session_id)
+    session = get_session(model.manager, session_id)
     if session === nothing
-        return ErrorResponse("error", "session_not_found", "No active session", now())
+        return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
 
     agent = FlootySessions.get_active_agent(session)
@@ -663,9 +666,10 @@ function handle_edit_message(handler::CoreProtocolHandler, req::EditMessageReque
 end
 
 function handle_generate_name(handler::CoreProtocolHandler, req::GenerateNameRequest, model::CoreModel)
-    session = get_active_session(model.manager)
+    session_id = UUID(req.session_id)
+    session = get_session(model.manager, session_id)
     if session === nothing
-        return ErrorResponse("error", "session_not_found", "No active session", now())
+        return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
 
     agent = FlootySessions.get_active_agent(session)
@@ -686,10 +690,11 @@ function _generate_name_from_message(msg::String)::String
 end
 
 function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolRequest, model::CoreModel)
-    session = get_active_session(model.manager)
+    session_id = UUID(req.session_id)
+    session = get_session(model.manager, session_id)
     if session === nothing
-        @warn "handle_execute_tool: No active session"
-        return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
+        @warn "handle_execute_tool: Session not found"
+        return ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Session not found: $(req.session_id)", now())
     end
 
     pending_tools = get(session.metadata, "pending_tool_calls", nothing)
@@ -1013,7 +1018,8 @@ function _continue_after_tool(model::CoreModel, session::Session, agent, model_r
 end
 
 function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRegenerateRequest, model::CoreModel)
-    session = get_active_session(model.manager)
+    session_id = UUID(req.session_id)
+    session = get_session(model.manager, session_id)
     if session === nothing
         return ErrorResponse("error", "session_not_found", "Session not found: $(req.session_id)", now())
     end
