@@ -52,6 +52,9 @@ end
 # Global model instance (like TUI's model)
 const CORE_MODEL = Ref{Union{CoreModel, Nothing}}(nothing)
 
+# Lock for serializing process-global cd() in handle_set_workspace
+const workspace_lock = ReentrantLock()
+
 function get_model()::CoreModel
     if CORE_MODEL[] === nothing
         CORE_MODEL[] = CoreModel()
@@ -513,7 +516,10 @@ function handle_set_workspace(handler::CoreProtocolHandler, req::SetWorkspaceReq
         if isempty(path) || !isdir(path)
             return WorkspaceSetResponse("workspace_set", req.path, "Not a directory: $path", now())
         end
-        cd(path)
+        # cd is process-global — use a lock to avoid racing with other handlers
+        lock(workspace_lock) do
+            cd(path)
+        end
         @info "Workspace changed" path=path
         return WorkspaceSetResponse("workspace_set", path, nothing, now())
     catch e
