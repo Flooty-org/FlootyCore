@@ -267,7 +267,7 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
                 @info "handle_send_message: chat complete" has_result=(result !== nothing)
 
                 if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
-                    _stream_response(model, session, agent, model)
+                    _stream_response(model, session, agent)
                 end
             catch e
                 @error "handle_send_message: chat failed" error=e
@@ -291,7 +291,7 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
     end
 end
 
-function _stream_response(model::CoreModel, session::Session, agent, model_ref::CoreModel)
+function _stream_response(model::CoreModel, session::Session, agent)
     try
         # Check last message for tool calls
         messages = get_messages(agent.context)
@@ -361,7 +361,7 @@ function _stream_response(model::CoreModel, session::Session, agent, model_ref::
         @error "_stream_response error" error=e
         error_msg = "Error: $(sprint(showerror, e))"
         # Add error to agent's context if available (shows in red in TUI)
-        if @isdefined(agent) && agent !== nothing
+        if agent !== nothing
             try
                 prov = provider(agent)
                 error_msg_obj = create_message(prov, "tool", error_msg)
@@ -788,7 +788,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                 broadcast_message(model, tool_event)
                 @info "handle_execute_tool: Broadcast complete for $(next_tool["tool_name"])"
             else
-                @async _continue_after_tool(model, session, agent, model)
+                @async _continue_after_tool(model, session, agent)
             end
 
             return exec_event
@@ -815,7 +815,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
                 )
                 broadcast_message(model, tool_event)
             else
-                _continue_after_tool(model, session, agent, model)
+                _continue_after_tool(model, session, agent)
             end
 
             return exec_event
@@ -849,7 +849,7 @@ function handle_execute_tool(handler::CoreProtocolHandler, req::ExecuteToolReque
             exec_event = ToolExecutedResponse("tool_executed", req.session_id, req.tool_call_id, false, "Alternative chosen: $(first(alternative_input, 50))...", now())
             broadcast_to_others(exec_event)
             
-            @async _continue_after_tool(model, session, agent, model)
+            @async _continue_after_tool(model, session, agent)
             
             return exec_event
         end
@@ -933,7 +933,7 @@ function _add_tool_request_message!(agent, tool_name, args)
     FlootyAbstract.add_message!(agent.context, sys_msg)
 end
 
-function _continue_after_tool(model::CoreModel, session::Session, agent, model_ref::CoreModel)
+function _continue_after_tool(model::CoreModel, session::Session, agent)
     try
         # Continue conversation with LLM - call chat_stream directly to avoid
         # injecting an empty user message into the context.
@@ -1049,7 +1049,7 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
             result = FlootyAbstract.chat(agent, req.new_content; stream=false, auto_tools=false)
             @info "handle_edit_and_regenerate: chat complete" has_result=(result !== nothing)
             if result !== nothing && model.active_server !== nothing && !isempty(model.active_server.connections)
-                _stream_response(model, session, agent, model)
+                _stream_response(model, session, agent)
             end
         catch e
             @error "handle_edit_and_regenerate: chat failed" error=e
