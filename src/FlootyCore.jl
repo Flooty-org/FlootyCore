@@ -1073,9 +1073,12 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
         # 1. Start PeerCompute (Go) if requested
         if p2p_provider in ["peercompute", "both"] || use_both
             try
+                # Create OllamaProvider to delegate to for message handling
+                ollama_provider = OllamaProvider()
                 pc_config = Dict{Symbol,Any}(
                     :bootstrap_node => enable_bootstrap,
-                    :bootstrap_peers => isempty(bootstrap_addr) ? String[] : [bootstrap_addr]
+                    :bootstrap_peers => isempty(bootstrap_addr) ? String[] : [bootstrap_addr],
+                    :wrapped => ollama_provider
                 )
                 pc = FlootyAbstract.create_provider_instance(:peercompute; config=pc_config)
                 started = start_provider(pc)
