@@ -16,7 +16,7 @@ using FlootySessions
 using FlootySessions: Session, SessionManager, session_tools, list_default_tools, create_session!, set_active_session!, get_active_session, get_session, list_sessions, close_session!, get_messages, add_message!, get_full_history
 
 using FlootyWebSockets
-using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInfo, ListModelsRequest, ListModelsResponse, ModelInfo, StreamChunkEvent, StreamCompleteEvent, SaveSessionsRequest, SaveSessionsResponse, SetModelRequest, SetModelResponse, DeleteMessageRequest, EditMessageRequest, GenerateNameRequest, ExecuteToolRequest, EditAndRegenerateRequest, MessageDeletedResponse, MessageEditedResponse, NameGeneratedResponse, ToolExecutedResponse, EditAndRegenerateResponse, ToolCallEvent, MessageItem, ListFilesRequest, ListFilesResponse, FileInfo
+using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInfo, ListModelsRequest, ListModelsResponse, ModelInfo, StreamChunkEvent, StreamCompleteEvent, SaveSessionsRequest, SaveSessionsResponse, SetModelRequest, SetModelResponse, DeleteMessageRequest, EditMessageRequest, GenerateNameRequest, ExecuteToolRequest, EditAndRegenerateRequest, MessageDeletedResponse, MessageEditedResponse, NameGeneratedResponse, ToolExecutedResponse, EditAndRegenerateResponse, ToolCallEvent, MessageItem, ListFilesRequest, ListFilesResponse, FileInfo, SetWorkspaceRequest, WorkspaceSetResponse
 
 using FlootyBase
 using FlootyStreams
@@ -119,6 +119,8 @@ function _dispatch_request(handler::CoreProtocolHandler, msg::FlootyAbstract.Abs
         return handle_edit_and_regenerate(handler, msg, model)
     elseif msg isa ListFilesRequest
         return handle_list_files(handler, msg)
+    elseif msg isa SetWorkspaceRequest
+        return handle_set_workspace(handler, msg)
     else
         return ErrorResponse("error", "unknown_type", "Unknown request type: $(typeof(msg))", now())
     end
@@ -505,6 +507,20 @@ function handle_list_files(handler::CoreProtocolHandler, req::ListFilesRequest)
     end
 end
 
+function handle_set_workspace(handler::CoreProtocolHandler, req::SetWorkspaceRequest)
+    try
+        path = req.path
+        if isempty(path) || !isdir(path)
+            return WorkspaceSetResponse("workspace_set", req.path, "Not a directory: $path", now())
+        end
+        cd(path)
+        @info "Workspace changed" path=path
+        return WorkspaceSetResponse("workspace_set", path, nothing, now())
+    catch e
+        return WorkspaceSetResponse("workspace_set", req.path, "Error setting workspace: $e", now())
+    end
+end
+
 function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest)
     all_models = ModelInfo[]
 
@@ -559,22 +575,7 @@ function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest
         end
     end
 
-    # If no models fetched, return hardcoded fallback
-    if isempty(all_models)
-        @warn "No models fetched from any provider, using fallbacks"
-        all_models = [
-            ModelInfo("nemotron-3-nano:30b-cloud", "ollama"),
-            ModelInfo("qwen3:4b", "ollama"),
-            ModelInfo("llama3.2:3b", "ollama"),
-            ModelInfo("Qwen/Qwen3-Coder-Next", "chutes"),
-            ModelInfo("moonshotai/Kimi-K2.5-TEE", "chutes"),
-            ModelInfo("gpt-4", "openai"),
-            ModelInfo("gpt-4-turbo", "openai"),
-            ModelInfo("llama3:8b", "barelibp2p"),
-            ModelInfo("qwen2.5:7b", "barelibp2p"),
-            ModelInfo("mistral:7b", "barelibp2p"),
-        ]
-    end
+    # No fallback — return whatever was actually fetched
 
     return ListModelsResponse("models_list", "all", all_models, now())
 end
