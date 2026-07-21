@@ -922,10 +922,14 @@ function _add_tool_request_message!(agent, tool_name, args)
 
    Press 'y' to allow | 'n' to deny | 'r' to remember | F7:diff"""
     else
-        # Standard tool format
-        args_str = isempty(args) ? "" : join(["$k=$v" for (k, v) in args], " ")
-        cmd_str = isempty(args_str) ? "no arguments" : args_str
-        tool_request_msg = """🔧 Tool Request: $tool_name $cmd_str
+        # Standard tool format - function call style
+        if isempty(args)
+            func_str = "$tool_name()"
+        else
+            args_str = join(["$k=$(repr(v))" for (k, v) in args], ", ")
+            func_str = "$tool_name($args_str)"
+        end
+        tool_request_msg = """🔧 $func_str
 
    Press 'y' to allow | 'n' to deny | 'r' to remember"""
     end
