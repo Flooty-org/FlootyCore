@@ -1347,5 +1347,6 @@ function (@main)(ARGS)
                bootstrap_addr=bootstrap_addr,
                enable_nat=enable_nat, enable_relay=enable_relay,
                enable_hole_punching=enable_hole_punching, enable_mdns=enable_mdns)
+end
 
 end # module FlootyCore
