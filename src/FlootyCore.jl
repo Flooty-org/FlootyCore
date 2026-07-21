@@ -1072,7 +1072,9 @@ end
 function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="flooty-core", 
                     enable_bootstrap::Bool=false, enable_peer::Bool=false,
                     p2p_provider::String="peercompute", use_both::Bool=false,
-                    bootstrap_addr::String="")
+                    bootstrap_addr::String="",
+                    enable_nat::Bool=true, enable_relay::Bool=true,
+                    enable_hole_punching::Bool=true, enable_mdns::Bool=true)
     println("="^60)
     println("FlootyCore Server")
     println("="^60)
@@ -1090,7 +1092,11 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
                 pc_config = Dict{Symbol,Any}(
                     :bootstrap_node => enable_bootstrap,
                     :bootstrap_peers => isempty(bootstrap_addr) ? String[] : [bootstrap_addr],
-                    :wrapped => ollama_provider
+                    :wrapped => ollama_provider,
+                    :enable_nat => enable_nat,
+                    :enable_relay => enable_relay,
+                    :enable_hole_punching => enable_hole_punching,
+                    :enable_mdns => enable_mdns
                 )
                 pc = FlootyAbstract.create_provider_instance(:peercompute; config=pc_config)
                 started = start_provider(pc)
@@ -1248,6 +1254,10 @@ function (@main)(ARGS)
     p2p_provider = "peercompute"
     use_both = false
     bootstrap_addr = ""
+    enable_nat = true
+    enable_relay = true
+    enable_hole_punching = true
+    enable_mdns = true
     
     i = 1
     while i <= length(ARGS)
@@ -1274,6 +1284,17 @@ function (@main)(ARGS)
             i += 2
         elseif ARGS[i] == "--use-both"
             use_both = true
+        elseif ARGS[i] == "--no-nat"
+            enable_nat = false
+            i += 1
+        elseif ARGS[i] == "--no-relay"
+            enable_relay = false
+            i += 1
+        elseif ARGS[i] == "--no-hole-punch"
+            enable_hole_punching = false
+            i += 1
+        elseif ARGS[i] == "--no-mdns"
+            enable_mdns = false
             i += 1
         elseif ARGS[i] == "--barelibp2p"
             p2p_provider = "barelibp2p"
@@ -1289,16 +1310,15 @@ function (@main)(ARGS)
             println("  --log-level LEVEL        Logging level: debug, info, warn, error (default: info)")
             println()
             println("P2P Provider Options:")
-            println("  --bootstrap              Start P2P provider as bootstrap + peer (provider node)")
-            println("  --peer                   Start P2P provider as peer only (discovers bootstrap)")
-            println("  --bootstrap-addr ADDR    Bootstrap peer multiaddress (for --peer mode)")
-            println("  --p2p-provider NAME      P2P provider: peercompute, barelibp2p (default: peercompute)")
-            println("  --barelibp2p             Shortcut for --p2p-provider barelibp2p")
             println("  --use-both               Use both PeerCompute [Go] and BareLibP2P [Julia] providers")
             println()
+            println("P2P Network Options:")
+            println("  --no-nat                 Disable NAT traversal (AutoNAT)")
+            println("  --no-relay               Disable circuit relay")
+            println("  --no-hole-punch          Disable hole-punching (DCUtR)")
+            println("  --no-mdns                Disable mDNS local discovery")
+            println()
             println("  --help, -h               Show this help")
-            return
-        else
             i += 1
         end
     end
@@ -1324,7 +1344,8 @@ function (@main)(ARGS)
     run_server(host=host, port=port, 
                enable_bootstrap=bootstrap_enable, enable_peer=peer_enable,
                p2p_provider=p2p_provider, use_both=use_both,
-               bootstrap_addr=bootstrap_addr)
-end
+               bootstrap_addr=bootstrap_addr,
+               enable_nat=enable_nat, enable_relay=enable_relay,
+               enable_hole_punching=enable_hole_punching, enable_mdns=enable_mdns)
 
 end # module FlootyCore
