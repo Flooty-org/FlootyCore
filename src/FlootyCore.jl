@@ -1133,7 +1133,7 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
                     # Set the Go node to forward inference via NamedPorts proxy URL
                     # so that the P2P node uses the stable URL instead of raw port
                     try
-                        PeerCompute.set_api_url("http://peercompute-inference.localhost:$(NamedPorts.DEFAULT_PROXY_PORT)/inference")
+                        FlootyStreams.set_inference_api_url("http://peercompute-inference.localhost:$(NamedPorts.DEFAULT_PROXY_PORT)/inference")
                         println("PeerCompute [Go]: API URL set to NamedPorts proxy")
                     catch e
                         @warn "Could not set NamedPorts API URL" error=e
