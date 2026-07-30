@@ -1103,9 +1103,41 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
                     :enable_mdns => enable_mdns
                 )
                 pc = FlootyAbstract.create_provider_instance(:peercompute; config=pc_config)
+
+                # Allocate free ports via NamedPorts before starting the node.
+                # This centralizes port management in FlootyCore (daemon) so that
+                # any number of FlootyApp-like applications can connect to stable URLs.
+                pc.p2p_port = NamedPorts.find_free_port(pc.p2p_port, pc.p2p_port + 100)
+                pc.api_port = NamedPorts.find_free_port(pc.api_port, pc.api_port + 100)
+
+                # Register inference endpoint with NamedPorts for stable URL access.
+                # FlootyApp can connect to http://peercompute-inference.localhost:1355
+                # instead of remembering the actual port.
+                try
+                    if !NamedPorts.is_proxy_running()
+                        @async NamedPorts.start_proxy()
+                        sleep(1)
+                    end
+                    state_dir = NamedPorts.resolve_state_dir(NamedPorts.DEFAULT_PROXY_PORT)
+                    NamedPorts.ensure_state_dir(state_dir)
+                    store = NamedPorts.RouteStore(state_dir)
+                    NamedPorts.add_route!(store, "peercompute-inference", pc.api_port, getpid())
+                    println("NamedPort: http://peercompute-inference.localhost:$(NamedPorts.DEFAULT_PROXY_PORT)")
+                catch e
+                    @warn "Could not register NamedPort route" error=e
+                end
+
                 started = start_provider(pc)
-                
+
                 if started
+                    # Set the Go node to forward inference via NamedPorts proxy URL
+                    # so that the P2P node uses the stable URL instead of raw port
+                    try
+                        PeerCompute.set_api_url("http://peercompute-inference.localhost:$(NamedPorts.DEFAULT_PROXY_PORT)/inference")
+                        println("PeerCompute [Go]: API URL set to NamedPorts proxy")
+                    catch e
+                        @warn "Could not set NamedPorts API URL" error=e
+                    end
                     println("PeerCompute [Go]: ENABLED ($(enable_bootstrap ? "bootstrap+peer" : "peer"))")
                 else
                     println("PeerCompute [Go]: FAILED")
