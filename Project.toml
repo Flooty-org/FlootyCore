@@ -8,6 +8,7 @@ Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 FlootyAbstract = "cebe1fc3-b0aa-42c6-ad50-daf6444249a8"
 FlootyAgents = "95131ab9-a123-4051-ae3d-83b8b4e06cf9"
 FlootyBase = "d7457f72-71a4-4f9c-bcc7-a89b19590879"
+FlootyHub = "508710d8-3e3a-4883-b65f-5cbb141de57d"
 FlootySessions = "963c42d5-230d-4615-aa6e-0698ef3b700d"
 FlootyStreams = "6174e9c5-3b68-4377-bc3a-426e3f12d78b"
 FlootyWebSockets = "8d9f2a1c-7e3b-4c5d-a6b7-8c9d0e1f2a3b"
@@ -22,6 +23,7 @@ UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 FlootyAbstract = {path = "../FlootyAbstract"}
 FlootyAgents = {path = "../FlootyAgents"}
 FlootyBase = {path = "../FlootyBase"}
+FlootyHub = {path = "../FlootyHub"}
 FlootySessions = {path = "../FlootySessions"}
 FlootyStreams = {path = "../FlootyStreams"}
 FlootyWebSockets = {path = "../FlootyWebSockets"}
@@ -29,6 +31,7 @@ NamedPorts = {path = "../NamedPorts"}
 
 [compat]
 Dates = "1.11.0"
+FlootyHub = "0.1"
 HTTP = "1.10.0"
 JSON3 = "1.14.3"
 Logging = "1.11.0"

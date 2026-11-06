@@ -5,8 +5,8 @@ using UUIDs
 using JSON3
 using Logging
 
-# Disable Julia @info/@debug logging for cleaner console output
-disable_logging(Logging.Info)
+# Log level is now controlled by the --log-level CLI option.
+# Default is "warn" for clean output; use --log-level debug for full diagnostics.
 
 using FlootyAbstract
 using FlootyAbstract: create_message, content, AbstractFlootyError, AbstractMessage, provider, list_provider_models, context, tools, create_agent, call_name, call_arguments, execute_tool, response_message, response_has_tool_calls
@@ -20,14 +20,21 @@ using FlootyWebSockets: WebSocketServer, start_server!, stop_server!, SessionInf
 
 using FlootyBase
 using FlootyStreams
+import FlootyHub
 using HTTP
 using JSON3
 using NamedPorts
+using Sockets
 
 # Bootstrap.jl removed — bootstrap logic is now in FlootyStreams/PeerCompute
 
+include("node.jl")
+include("httpapi.jl")
+
 export ServerConfig, run_server
 export CoreProtocolHandler, CoreModel
+export NodeConfig, NodeService, start_node!, stop_node!, node_status, node_models,
+       node_http_handler, join_network!, start_share!, stop_share!
 
 struct ServerConfig
     host::String
@@ -149,14 +156,31 @@ function handle_identify(handler::CoreProtocolHandler, req::IdentifyRequest)
     return WelcomeResponse("welcome", string(uuid4()), "0.1.0", now())
 end
 
+function _poolside_config()::Dict{Symbol,Any}
+    Dict{Symbol,Any}(
+        :baseURL => get(ENV, "FLOOTY_INFERENCE_URL", "https://inference.poolside.ai/v1"),
+        :apiKey => get(ENV, "POOLSIDE_API_KEY", get(ENV, "OPENAI_API_KEY", "")),
+        :timeout => 120,
+    )
+end
+
+function _provider_config(provider_sym::Symbol)::Dict{Symbol,Any}
+    if provider_sym == :openai
+        return _poolside_config()
+    end
+    if provider_sym == :knotcompute
+        return Dict{Symbol,Any}(:wrapped => OllamaProvider())
+    end
+    return Dict{Symbol,Any}()
+end
+
 function handle_create_session(handler::CoreProtocolHandler, req::CreateSessionRequest, model::CoreModel)
     # Use default provider/model if not specified
-    provider_str = isempty(req.provider) ? "ollama" : req.provider
+    provider_str = isempty(req.provider) ? "openai" : req.provider
     provider_sym = Symbol(provider_str)
-    model_name = isempty(req.model) ? "kimi-k2.5:cloud" : req.model
+    model_name = isempty(req.model) ? "poolside/laguna-s-2.1" : req.model
 
-    prov = FlootyAbstract.create_provider_instance(provider_sym)
-
+    prov = FlootyAbstract.create_provider_instance(provider_sym; config=_provider_config(provider_sym))
     session_tools = list_default_tools()
     built_tools = try
         [FlootyAbstract.build_tool(t, prov) for t in session_tools]
@@ -164,20 +188,19 @@ function handle_create_session(handler::CoreProtocolHandler, req::CreateSessionR
         @warn "Failed to build tools, continuing without tools" error=e
         []
     end
-
-    agent = create_agent("Assistant", provider_sym; model=model_name, tools=built_tools)
+    agent = Agent("Assistant", prov; model=model_name, tools=built_tools)
     session = create_session!(model.manager, req.name; root_agent=agent)
     set_active_session!(model.manager, session.id)
 
     # Store the model name in session
     session.metadata["model"] = model_name
-    session.metadata["provider"] = req.provider
+    session.metadata["provider"] = provider_str
 
     return SessionCreatedResponse(
         "session_created",
         string(session.id),
         session.name,
-        req.provider,
+        provider_str,
         model_name,
         string(session.created_at),
         now()
@@ -190,7 +213,7 @@ function handle_list_sessions(handler::CoreProtocolHandler, req::ListSessionsReq
 
     session_infos = map(sessions) do s
         msg_count = s.root_agent !== nothing ? length(get_messages(s.root_agent.context)) : 0
-        provider = get(s.metadata, "provider", "ollama")
+        provider = get(s.metadata, "provider", "openai")
         model_name = get(s.metadata, "model", "")
         SessionInfo(string(s.id), s.name, provider, model_name, string(s.created_at), msg_count)
     end
@@ -534,7 +557,7 @@ function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest
     # Only query P2P providers if they're actually running
     providers = [
         (:ollama, Dict{Symbol,Any}(:baseURL => "http://localhost:11434")),
-        (:openai, Dict{Symbol,Any}(:baseURL => "https://api.openai.com/v1", :apiKey => get(ENV, "OPENAI_API_KEY", ""))),
+        (:openai, Dict{Symbol,Any}(:baseURL => "https://inference.poolside.ai/v1", :apiKey => get(ENV, "POOLSIDE_API_KEY", get(ENV, "OPENAI_API_KEY", "")), :timeout => 120)),
         (:chutes, Dict{Symbol,Any}(:baseURL => "https://llm.chutes.ai", :apiKey => get(ENV, "CHUTES_API_TOKEN", ""))),
     ]
     
@@ -543,16 +566,28 @@ function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest
     if pc !== nothing && pc.node_running
         push!(providers, (:peercompute, Dict{Symbol,Any}()))
         @info "Including PeerCompute in model discovery"
+    else
+        @info "PeerCompute not running" provider_exists=(pc !== nothing) node_running=(pc !== nothing ? pc.node_running : false)
+    end
+    
+    # Add KnotCompute only if it's running
+    kc = FlootyStreams.GLOBAL_KNOTCOMPUTE_PROVIDER[]
+    if kc !== nothing && kc.nodeRunning
+        push!(providers, (:knotcompute, Dict{Symbol,Any}()))
+        @info "Including KnotCompute in model discovery"
+    else
+        @info "KnotCompute not running" provider_exists=(kc !== nothing) node_running=(kc !== nothing ? kc.nodeRunning : false)
     end
     
     # Add BareLibP2P only if it's running
     bl = FlootyStreams.GLOBAL_BARELIBP2P_PROVIDER[]
-    @info "Checking BareLibP2P" provider_exists=(bl !== nothing) node_running=(bl !== nothing ? bl.node_running : false)
     if bl !== nothing && bl.node_running
         push!(providers, (:barelibp2p, Dict{Symbol,Any}()))
         @info "Including BareLibP2P in model discovery"
+    else
+        @info "BareLibP2P not running" provider_exists=(bl !== nothing) node_running=(bl !== nothing ? bl.node_running : false)
     end
-
+    
     @info "Providers to query" providers=[p[1] for p in providers]
 
     for (provider_id, config) in providers
@@ -604,7 +639,7 @@ function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, mo
         # Update both model and provider
         agent.model = req.model
         provider_id = Symbol(req.provider)
-        agent.provider = FlootyAbstract.create_provider_instance(Val(provider_id))
+        agent.provider = FlootyAbstract.create_provider_instance(Val(provider_id); config=_provider_config(provider_id))
         
         # Store original provider type for BareLibP2P models
         # Format: "model_name:original_provider" or just track separately
@@ -1083,10 +1118,17 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
     println("FlootyCore Server")
     println("="^60)
     
+    # Warn if a P2P provider is selected but neither --bootstrap nor --peer is set
+    if p2p_provider != "peercompute" && !enable_bootstrap && !enable_peer
+        @warn "P2P provider '$p2p_provider' selected but neither --bootstrap nor --peer specified."
+        @warn "Add --bootstrap (to run as bootstrap+peer) or --peer (to connect to existing bootstrap)."
+        @warn "Use --no-p2p to suppress this warning and run web UI only."
+    end
+    
     # ── Start P2P Provider(s) ──
     # --bootstrap: starts bootstrap node + peer (provider/host mode)
     # --peer: starts peer only (discovers existing bootstrap)
-    # p2p_provider: "peercompute" (Go), "barelibp2p" (Julia), or "both"
+    # p2p_provider: "peercompute" (Go), "barelibp2p" (Julia), "knotcompute" (Rust), or "both"
     if enable_bootstrap || enable_peer
         # 1. Start PeerCompute (Go) if requested
         if p2p_provider in ["peercompute", "both"] || use_both
@@ -1176,6 +1218,57 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
             end
         end
         
+        # 3. Start KnotCompute (Rust/iroh) if requested
+        if p2p_provider in ["knotcompute", "knot", "both"] || use_both
+            try
+                ollama_provider = OllamaProvider()
+                kc_config = Dict{Symbol,Any}(
+                    :bootstrap_node => enable_bootstrap,
+                    :bootstrap_peers => isempty(bootstrap_addr) ? String[] : [bootstrap_addr],
+                    :wrapped => ollama_provider,
+                )
+                kc = FlootyAbstract.create_provider_instance(:knotcompute; config=kc_config)
+                
+                # Allocate free ports via NamedPorts before starting the node
+                kc.p2pPort = NamedPorts.find_free_port(kc.p2pPort, kc.p2pPort + 100)
+                kc.apiPort = NamedPorts.find_free_port(kc.apiPort, kc.apiPort + 100)
+                
+                # Register inference endpoint with NamedPorts for stable URL access
+                try
+                    if !NamedPorts.is_proxy_running()
+                        @async NamedPorts.start_proxy()
+                        sleep(1)
+                    end
+                    state_dir = NamedPorts.resolve_state_dir(NamedPorts.DEFAULT_PROXY_PORT)
+                    NamedPorts.ensure_state_dir(state_dir)
+                    store = NamedPorts.RouteStore(state_dir)
+                    NamedPorts.add_route!(store, "knotcompute-inference", kc.apiPort, getpid())
+                    println("NamedPort: http://knotcompute-inference.localhost:$(NamedPorts.DEFAULT_PROXY_PORT)")
+                catch e
+                    @warn "Could not register KnotCompute NamedPort route" error=e
+                end
+                
+                started = start_provider(kc; config=Dict{Symbol,Any}(
+                    :enable_relay => enable_relay,
+                    :enable_mdns => enable_mdns,
+                ))
+                
+                if started
+                    try
+                        FlootyAbstract.set_inference_api_url(kc, "http://knotcompute-inference.localhost:$(NamedPorts.DEFAULT_PROXY_PORT)/inference")
+                        println("KnotCompute [Rust]: API URL set to NamedPorts proxy")
+                    catch e
+                        @warn "Could not set KnotCompute NamedPorts API URL" error=e
+                    end
+                    println("KnotCompute [Rust]: ENABLED ($(enable_bootstrap ? "bootstrap+peer" : "peer"))")
+                else
+                    println("KnotCompute [Rust]: FAILED")
+                end
+            catch e
+                println("KnotCompute [Rust]: ERROR ($e)")
+            end
+        end
+        
         println("-"^60)
     end
     
@@ -1254,12 +1347,216 @@ function run_server(; host::String="0.0.0.0", port::Int=8081, name::String="floo
             @warn "Error stopping BareLibP2P [Julia]" error=e
         end
         
+        # Stop KnotCompute (Rust) if running
+        try
+            kc = FlootyStreams.GLOBAL_KNOTCOMPUTE_PROVIDER[]
+            if kc !== nothing && kc.nodeRunning
+                stop_provider(kc)
+                println("KnotCompute [Rust]: Stopped")
+            end
+        catch e
+            @warn "Error stopping KnotCompute [Rust]" error=e
+        end
+        
         stop_server!(server)
         NamedPorts.remove_route!(store, name)
 end
 end
 
+"""
+    start_node_server!(config::NodeConfig=NodeConfig()) -> (NodeService, WebSocketServer)
+
+Start the headless node and its protocol server. This is the entry point used
+by clients that want FlootyCore in-process; the process-wide service is also
+available through `GLOBAL_NODE_SERVICE`.
+"""
+function start_node_server!(config::NodeConfig=NodeConfig())
+    service = start_node!(config)
+    model = get_model()
+    handler = CoreProtocolHandler()
+    server = WebSocketServer(handler; host=config.host, port=config.port,
+                             http_handler=node_http_handler(service))
+    model.active_server = server
+    start_server!(server)
+    return service, server
+end
+
+function run_node_server(; kwargs...)
+    service, server = start_node_server!(NodeConfig(; kwargs...))
+    println("FlootyCore node listening on http://$(service.config.host):$(service.config.port)")
+    println("Hub: $(node_status(service).hub_url)")
+    try
+        while server.running
+            sleep(1)
+        end
+    catch e
+        e isa InterruptException || rethrow()
+        println("\nShutting down...")
+    finally
+        stop_node_server!(server)
+        stop_node!(service)
+    end
+end
+
+stop_node_server!(server::WebSocketServer) = stop_server!(server)
+
+export start_node_server!, stop_node_server!, run_node_server
+
+function _print_node_help()
+    println("FlootyCore headless node")
+    println()
+    println("Usage: julia -m FlootyCore [options]")
+    println()
+    println("Options:")
+    println("  --host HOST              Bind address (default: 127.0.0.1)")
+    println("  --port PORT              HTTP/WebSocket port (default: 8081)")
+    println("  --hub-host HOST          FlootyHub bind address (default: 127.0.0.1)")
+    println("  --hub-port PORT          FlootyHub port (default: 4434)")
+    println("  --hub-ctx N              Hub context size (default: 8192)")
+    println("  --hub-gpu-layers N       Hub GPU layers (default: 99)")
+    println("  --hub-threads N          Hub CPU threads (default: 4)")
+    println("  --hub-idle-unload SEC    Unload idle Hub models after SEC seconds (0 = off)")
+    println("  --hub-api-key KEY        Bearer token for FlootyHub")
+    println("  --no-serve-models        Do not expose local GGUF models")
+    println("  --bootstrap-peer ADDR    Bootstrap peer (repeatable)")
+    println("  --bootstrap-addr ADDR    Comma-separated bootstrap peers")
+    println("  --membership-secret S    Shared P2P membership secret")
+    println("  --no-mdns                Disable mDNS local discovery")
+    println("  --no-relay               Disable relay transport")
+    println("  --share                  Publish the Hub through zrok")
+    println("  --zrok-bin PATH          zrok executable (default: auto-detect zrok/zrok2)")
+    println("  --zrok-auth USER:PASS    zrok basic auth for the share")
+    println("  --zrok-name NAME         zrok2 name selection (NAME or NAMESPACE:NAME)")
+    println("  --log-level LEVEL        debug, info, warn, error (default: warn)")
+    println("  --legacy-p2p             Use the legacy P2P server CLI")
+    println("  --help, -h               Show this help")
+end
+
+function _run_node_main(ARGS)
+    host = "127.0.0.1"
+    port = 8081
+    hub_host = "127.0.0.1"
+    hub_port = 4434
+    hub_ctx = 8192
+    hub_gpu_layers = 99
+    hub_threads = 4
+    hub_idle_unload = 0
+    hub_api_key = ""
+    serve_models = true
+    bootstrap_peers = String[]
+    membership_secret_value = ""
+    enable_mdns = true
+    enable_relay = true
+    share = false
+    zrok_bin = ""
+    zrok_auth = ""
+    zrok_name = ""
+    log_level = "warn"
+
+    i = 1
+    while i <= length(ARGS)
+        arg = ARGS[i]
+        if arg == "--host" && i + 1 <= length(ARGS)
+            host = ARGS[i+1]
+            i += 2
+        elseif arg == "--port" && i + 1 <= length(ARGS)
+            port = parse(Int, ARGS[i+1])
+            i += 2
+        elseif arg == "--hub-host" && i + 1 <= length(ARGS)
+            hub_host = ARGS[i+1]
+            i += 2
+        elseif arg == "--hub-port" && i + 1 <= length(ARGS)
+            hub_port = parse(Int, ARGS[i+1])
+            i += 2
+        elseif arg == "--hub-ctx" && i + 1 <= length(ARGS)
+            hub_ctx = parse(Int, ARGS[i+1])
+            i += 2
+        elseif arg == "--hub-gpu-layers" && i + 1 <= length(ARGS)
+            hub_gpu_layers = parse(Int, ARGS[i+1])
+            i += 2
+        elseif arg == "--hub-threads" && i + 1 <= length(ARGS)
+            hub_threads = parse(Int, ARGS[i+1])
+            i += 2
+        elseif arg == "--hub-idle-unload" && i + 1 <= length(ARGS)
+            hub_idle_unload = parse(Int, ARGS[i+1])
+            i += 2
+        elseif arg == "--hub-api-key" && i + 1 <= length(ARGS)
+            hub_api_key = ARGS[i+1]
+            i += 2
+        elseif arg == "--no-serve-models"
+            serve_models = false
+            i += 1
+        elseif arg == "--serve-models"
+            serve_models = true
+            i += 1
+        elseif arg == "--bootstrap-peer" && i + 1 <= length(ARGS)
+            push!(bootstrap_peers, ARGS[i+1])
+            i += 2
+        elseif arg == "--bootstrap-addr" && i + 1 <= length(ARGS)
+            append!(bootstrap_peers, split(ARGS[i+1], ','; keepempty=false))
+            i += 2
+        elseif arg == "--membership-secret" && i + 1 <= length(ARGS)
+            membership_secret_value = ARGS[i+1]
+            i += 2
+        elseif arg == "--no-mdns"
+            enable_mdns = false
+            i += 1
+        elseif arg == "--no-relay"
+            enable_relay = false
+            i += 1
+        elseif arg == "--share"
+            share = true
+            i += 1
+        elseif arg == "--zrok-bin" && i + 1 <= length(ARGS)
+            zrok_bin = ARGS[i+1]
+            i += 2
+        elseif arg == "--zrok-auth" && i + 1 <= length(ARGS)
+            zrok_auth = ARGS[i+1]
+            i += 2
+        elseif arg == "--zrok-name" && i + 1 <= length(ARGS)
+            zrok_name = ARGS[i+1]
+            i += 2
+        elseif arg == "--log-level" && i + 1 <= length(ARGS)
+            log_level = lowercase(ARGS[i+1])
+            i += 2
+        elseif arg == "--help" || arg == "-h"
+            _print_node_help()
+            return
+        else
+            @warn "Unknown node option; use --legacy-p2p for the old P2P CLI" option=arg
+            i += 1
+        end
+    end
+
+    level = get(
+        Dict("debug" => Base.CoreLogging.Debug, "info" => Base.CoreLogging.Info,
+             "warn" => Base.CoreLogging.Warn, "error" => Base.CoreLogging.Error),
+        log_level,
+        Base.CoreLogging.Warn
+    )
+    Base.CoreLogging.global_logger(Base.CoreLogging.ConsoleLogger(stderr, level))
+
+    run_node_server(host=host, port=port,
+                    hub_host=hub_host, hub_port=hub_port,
+                    hub_ctx=hub_ctx, hub_gpu_layers=hub_gpu_layers,
+                    hub_threads=hub_threads,
+                    hub_idle_unload=hub_idle_unload,
+                    hub_api_key=hub_api_key,
+                    serve_models=serve_models,
+                    bootstrap_peers=bootstrap_peers,
+                    membership_secret=membership_secret_value,
+                    enable_mdns=enable_mdns, enable_relay=enable_relay,
+                    share=share, zrok_bin=zrok_bin, zrok_auth=zrok_auth,
+                    zrok_name=zrok_name)
+end
+
 function (@main)(ARGS)
+    if !("--legacy-p2p" in ARGS)
+        _run_node_main(ARGS)
+        return
+    end
+    filter!(x -> x != "--legacy-p2p", ARGS)
+
     if isempty(ARGS) || ARGS == [""]
         println("FlootyCore Server")
         println()
@@ -1268,15 +1565,17 @@ function (@main)(ARGS)
         println("Options:")
         println("  --host HOST              Bind address (default: 0.0.0.0)")
         println("  --port PORT              Port number (default: 8081)")
-        println("  --log-level LEVEL        Logging level: debug, info, warn, error (default: info)")
+        println("  --log-level LEVEL        Logging level: debug, info, warn, error (default: warn)")
         println()
         println("P2P Provider Options:")
         println("  --bootstrap              Start P2P provider as bootstrap + peer (provider node)")
-        println("  --peer                   Start P2P provider as peer only (discovers bootstrap)")
-        println("  --bootstrap-addr ADDR    Bootstrap peer multiaddress (for --peer mode)")
-        println("  --p2p-provider NAME      P2P provider: peercompute, barelibp2p (default: peercompute)")
+        println("  --peer                   Start P2P provider as peer only (discovers existing bootstrap)")
+        println("  --no-p2p                 Skip starting any P2P provider (web UI only)")
+        println("  --bootstrap-addr ADDR    Bootstrap multiaddress (for --peer mode)")
+        println("  --p2p-provider NAME      P2P provider: peercompute, barelibp2p, knotcompute, both (default: peercompute)")
         println("  --barelibp2p             Shortcut for --p2p-provider barelibp2p")
-        println("  --use-both               Use both PeerCompute [Go] and BareLibP2P [Julia] providers")
+        println("  --knotcompute            Shortcut for --p2p-provider knotcompute")
+        println("  --use-both               Start all configured P2P providers simultaneously")
         println()
         println("  --help, -h               Show this help")
         return
@@ -1284,7 +1583,7 @@ function (@main)(ARGS)
     
     host = "0.0.0.0"
     port = 8081
-    log_level = "info"
+    log_level = "warn"
     bootstrap_enable = false
     peer_enable = false
     p2p_provider = "peercompute"
@@ -1320,6 +1619,10 @@ function (@main)(ARGS)
             i += 2
         elseif ARGS[i] == "--use-both"
             use_both = true
+        elseif ARGS[i] == "--no-p2p"
+            bootstrap_enable = false
+            peer_enable = false
+            i += 1
         elseif ARGS[i] == "--no-nat"
             enable_nat = false
             i += 1
@@ -1335,6 +1638,9 @@ function (@main)(ARGS)
         elseif ARGS[i] == "--barelibp2p"
             p2p_provider = "barelibp2p"
             i += 1
+        elseif ARGS[i] == "--knotcompute"
+            p2p_provider = "knotcompute"
+            i += 1
         elseif ARGS[i] == "--help" || ARGS[i] == "-h"
             println("FlootyCore Server")
             println()
@@ -1343,10 +1649,17 @@ function (@main)(ARGS)
             println("Options:")
             println("  --host HOST              Bind address (default: 0.0.0.0)")
             println("  --port PORT              Port number (default: 8081)")
-            println("  --log-level LEVEL        Logging level: debug, info, warn, error (default: info)")
+            println("  --log-level LEVEL        Logging level: debug, info, warn, error (default: warn)")
             println()
             println("P2P Provider Options:")
-            println("  --use-both               Use both PeerCompute [Go] and BareLibP2P [Julia] providers")
+            println("  --bootstrap              Start P2P provider as bootstrap + peer (provider node)")
+            println("  --peer                   Start P2P provider as peer only (discovers existing bootstrap)")
+            println("  --no-p2p                 Skip starting any P2P provider (web UI only)")
+            println("  --bootstrap-addr ADDR    Bootstrap multiaddress (for --peer mode)")
+            println("  --p2p-provider NAME      P2P provider: peercompute, barelibp2p, knotcompute, both (default: peercompute)")
+            println("  --barelibp2p             Shortcut for --p2p-provider barelibp2p")
+            println("  --knotcompute            Shortcut for --p2p-provider knotcompute")
+            println("  --use-both               Start all configured P2P providers simultaneously")
             println()
             println("P2P Network Options:")
             println("  --no-nat                 Disable NAT traversal (AutoNAT)")
@@ -1355,19 +1668,29 @@ function (@main)(ARGS)
             println("  --no-mdns                Disable mDNS local discovery")
             println()
             println("  --help, -h               Show this help")
-            i += 1
+            return
         end
     end
     
     level = get(
         Dict("debug" => Base.CoreLogging.Debug, "info" => Base.CoreLogging.Info, "warn" => Base.CoreLogging.Warn, "error" => Base.CoreLogging.Error),
         log_level,
-        Base.CoreLogging.Info
+        Base.CoreLogging.Warn
     )
     Base.CoreLogging.global_logger(Base.CoreLogging.ConsoleLogger(stderr, level))
     
+    # Set RUST_LOG so Rust tracing (via KnotCompute2.enableTracing) respects --log-level
+    rust_log = if log_level == "debug"
+        "knotcompute=debug,iroh=warn,quinn=warn,rustls=warn,h3=warn"
+    elseif log_level == "info"
+        "knotcompute=info,iroh=warn,quinn=warn,rustls=warn,h3=warn"
+    else
+        "knotcompute=warn,iroh=warn,quinn=warn,rustls=warn,h3=warn"
+    end
+    ENV["RUST_LOG"] = rust_log
+    
     # Validate p2p_provider
-    if !(p2p_provider in ["peercompute", "barelibp2p", "julia"])
+    if !(p2p_provider in ["peercompute", "barelibp2p", "julia", "knotcompute", "both"])
         @warn "Unknown p2p-provider: $p2p_provider, using 'peercompute'"
         p2p_provider = "peercompute"
     end
