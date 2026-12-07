@@ -26,6 +26,7 @@ Base.@kwdef mutable struct NodeConfig
     enable_mdns::Bool = true
     enable_relay::Bool = true
     serve_models::Bool = true
+    compute::Bool = true
     share::Bool = false
     zrok_bin::String = ""
     zrok_auth::String = ""
@@ -44,16 +45,63 @@ mutable struct NodeService
     share_process::Union{Base.Process,Nothing}
     share_url::String
     share_token::String
+    ticket::String
     running::Bool
     lock::ReentrantLock
 
     function NodeService(config::NodeConfig)
         new(config, nothing, nothing, nothing, false, nothing, nothing, nothing,
-            nothing, "", "", false, ReentrantLock())
+            nothing, "", "", "", false, ReentrantLock())
     end
 end
 
 const GLOBAL_NODE_SERVICE = Ref{Union{NodeService,Nothing}}(nothing)
+const PEER_SNAPSHOT = IdDict{Any,Vector{NamedTuple}}()
+const PEER_TASK = IdDict{Any,Task}()
+const MODEL_SNAPSHOT = IdDict{Any,Vector{Any}}()
+const MODEL_TASK = IdDict{Any,Task}()
+
+function _cached_peers(service::NodeService)
+    compute = service.compute
+    compute === nothing && return NamedTuple[]
+    task = get(PEER_TASK, service, nothing)
+    if task !== nothing && istaskdone(task)
+        try
+            PEER_SNAPSHOT[service] = fetch(task)
+        catch
+        end
+        Base.delete!(PEER_TASK, service)
+        task = nothing
+    end
+    if task === nothing
+        PEER_TASK[service] = Threads.@spawn try
+            FlootyStreams.discover_peers(compute)
+        catch
+            NamedTuple[]
+        end
+    end
+    return get(PEER_SNAPSHOT, service, NamedTuple[])
+end
+
+function _cached_node_models(service::NodeService)
+    task = get(MODEL_TASK, service, nothing)
+    if task !== nothing && istaskdone(task)
+        try
+            MODEL_SNAPSHOT[service] = fetch(task)
+        catch
+        end
+        Base.delete!(MODEL_TASK, service)
+        task = nothing
+    end
+    if task === nothing
+        MODEL_TASK[service] = Threads.@spawn try
+            node_models(service)
+        catch
+            Any[]
+        end
+    end
+    return get(MODEL_SNAPSHOT, service, Any[])
+end
 
 function _terminate_process(process; timeout::Real = 2.0)
     for signal in (Base.SIGINT, Base.SIGTERM, Base.SIGKILL)
@@ -85,7 +133,7 @@ function _hub_headers(config::NodeConfig)
     return ["Authorization" => "Bearer $(strip(config.hub_api_key))"]
 end
 
-function _hub_ready(config::NodeConfig; timeout::Real=1.0)
+function _hub_ready(config::NodeConfig; timeout::Real=3.0)
     try
         response = HTTP.get(_hub_health_url(config);
                             headers=_hub_headers(config),
@@ -96,7 +144,7 @@ function _hub_ready(config::NodeConfig; timeout::Real=1.0)
     end
 end
 
-function _wait_for_hub(config::NodeConfig; timeout::Real=30.0)
+function _wait_for_hub(config::NodeConfig; timeout::Real=90.0)
     deadline = time() + timeout
     while time() < deadline
         _hub_ready(config) && return true
@@ -142,6 +190,13 @@ function ensure_hub!(service::NodeService)
     log_path = joinpath(tempdir(), "flootycore-hub-$(config.hub_port).log")
     log = open(log_path, "w")
     cmd = _hub_command(binary, config)
+    # The flootyhub shim may pin a Julia path from an older Juliaup install.
+    # Point it at this process's Julia so a Julia upgrade does not break the Hub.
+    hub_env = copy(ENV)
+    hub_env["JULIA_APPS_JULIA_CMD"] = joinpath(Sys.BINDIR, "julia")
+    hub_env["FLOOTY_MAX_GENERATION_SECONDS"] =
+        get(ENV, "FLOOTY_MAX_GENERATION_SECONDS", "120")
+    cmd = setenv(cmd, hub_env)
     service.hub_process = run(pipeline(cmd, stdout=log, stderr=log); wait=false)
     service.hub_log = log
     service.hub_owned = true
@@ -195,13 +250,29 @@ end
 Start the P2P transport and point it at the local Hub's OpenAI endpoint. The
 transport advertises only models the Hub can actually serve.
 """
+function _ensure_local_only!(service::NodeService)
+    config = service.config
+    hub_key = String(strip(config.hub_api_key))
+    service.local_provider = config.serve_models ?
+        FlootyStreams.OpenAIProvider(
+            baseURL=_hub_openai_base(config),
+            apiKey=hub_key) :
+        nothing
+    service.compute = nothing
+    service.router = FlootyStreams.RouterProvider(
+        local_provider=service.local_provider,
+        remote_provider=nothing,
+    )
+    return true
+end
+
 function ensure_compute!(service::NodeService)
     config = service.config
-    hub_key = strip(config.hub_api_key)
+    hub_key = String(strip(config.hub_api_key))
     service.local_provider = config.serve_models ?
-        FlootyStreams.OllamaProvider(
-            baseURL="http://$(config.hub_host):$(config.hub_port)",
-            apiKey=isempty(hub_key) ? nothing : hub_key) :
+        FlootyStreams.OpenAIProvider(
+            baseURL=_hub_openai_base(config),
+            apiKey=hub_key) :
         nothing
     models = _local_model_names(config)
     compute = FlootyStreams.FlootyComputeProvider(
@@ -227,6 +298,7 @@ function ensure_compute!(service::NodeService)
         @warn "[FlootyCore] P2P transport unavailable; continuing local-only"
     end
     service.compute = compute
+    service.ticket = _read_node_ticket(compute)
     service.router = FlootyStreams.RouterProvider(
         local_provider=service.local_provider,
         remote_provider=compute,
@@ -246,7 +318,11 @@ function start_node!(config::NodeConfig=NodeConfig())
     lock(service.lock) do
         service.running = true
         ensure_hub!(service)
-        ensure_compute!(service)
+        if config.compute
+            ensure_compute!(service)
+        else
+            _ensure_local_only!(service)
+        end
         if config.share
             try
                 start_share!(service; auth=config.zrok_auth, name=config.zrok_name)
@@ -328,24 +404,37 @@ function _model_status(m::FlootyStreams.RouterModel)
 end
 
 function node_status(service::NodeService)
-    peers = if service.compute === nothing
-        NamedTuple[]
-    else
-        try
-            FlootyStreams.discover_peers(service.compute)
-        catch
-            NamedTuple[]
-        end
-    end
+    peers = _cached_peers(service)
     return (
         running = service.running,
         hub_url = _hub_openai_base(service.config),
         node_id = service.compute === nothing ? "" : service.compute.nodeId,
         peers = peers,
-        models = [_model_status(m) for m in node_models(service)],
+        models = [_model_status(m) for m in _cached_node_models(service)],
         share_url = service.share_url,
         share_token = service.share_token,
     )
+end
+
+function _read_node_ticket(compute)
+    compute === nothing && return ""
+    maddrs = try
+        String(FlootyStreams.FlootyCompute.getMultiaddresses())
+    catch
+        return ""
+    end
+    tickets = try
+        JSON.parse(maddrs; dicttype = Vector{String})
+    catch
+        String[]
+    end
+    return isempty(tickets) ? "" : String(first(tickets))
+end
+
+function node_ticket(service::NodeService)
+    !isempty(service.ticket) && return service.ticket
+    service.ticket = _read_node_ticket(service.compute)
+    return service.ticket
 end
 
 function join_network!(service::NodeService, ticket::AbstractString)
@@ -384,9 +473,9 @@ function _zrok_share_url(line::AbstractString)
     end
     msg = String(line)
     try
-        obj = JSON3.read(line)
-        if obj isa JSON3.Object
-            msg = String(get(obj, :msg, msg))
+        obj = JSON.parse(line; dicttype = Dict{String,Any})
+        if obj isa AbstractDict
+            msg = String(get(obj, "msg", msg))
         end
     catch
     end

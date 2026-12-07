@@ -5,14 +5,29 @@ HTTP surface of the headless node. Flooty and other clients use this instead
 of starting providers or reaching FlootyHub/FlootyCompute directly.
 """
 
+function _client_disconnected(err)
+    err isa Base.IOError || err isa Base.SystemError || return false
+    message = sprint(showerror, err)
+    return occursin("stream is closed", message) ||
+           occursin("broken pipe", message) ||
+           occursin("connection reset", message) ||
+           occursin("EPIPE", message) ||
+           occursin("ECONNRESET", message)
+end
+
 function _send_json(http, status::Int, obj)
-    body = JSON3.write(obj)
-    HTTP.setstatus(http, status)
-    HTTP.setheader(http, "Content-Type" => "application/json; charset=utf-8")
-    HTTP.setheader(http, "Content-Length" => string(sizeof(body)))
-    HTTP.setheader(http, "Access-Control-Allow-Origin" => "*")
-    HTTP.startwrite(http)
-    write(http, body)
+    body = JSON.json(obj)
+    try
+        HTTP.setstatus(http, status)
+        HTTP.setheader(http, "Content-Type" => "application/json; charset=utf-8")
+        HTTP.setheader(http, "Content-Length" => string(sizeof(body)))
+        HTTP.setheader(http, "Access-Control-Allow-Origin" => "*")
+        HTTP.startwrite(http)
+        write(http, body)
+    catch err
+        _client_disconnected(err) || rethrow()
+        @debug "[FlootyCore] client disconnected before response" status
+    end
     return nothing
 end
 
@@ -53,14 +68,14 @@ end
 
 function _tool_parameters(schema)
     schema isa AbstractDict || return FlootyBase.ToolParameter[]
-    props = get(schema, :properties, get(schema, "properties", nothing))
+    props = get(schema, "properties", get(schema, "properties", nothing))
     props === nothing && return FlootyBase.ToolParameter[]
-    required = Set(String.(get(schema, :required, get(schema, "required", String[]))))
+    required = Set(String.(get(schema, "required", get(schema, "required", String[]))))
     params = FlootyBase.ToolParameter[]
     for (name, info) in pairs(props)
         info_dict = info isa AbstractDict ? info : Dict{String,Any}()
-        param_type = String(get(info_dict, :type, get(info_dict, "type", "string")))
-        desc = String(get(info_dict, :description, get(info_dict, "description", "")))
+        param_type = String(get(info_dict, "type", get(info_dict, "type", "string")))
+        desc = String(get(info_dict, "description", get(info_dict, "description", "")))
         push!(params, FlootyBase.ToolParameter(String(name), param_type, desc;
                                                required=String(name) in required))
     end
@@ -68,10 +83,10 @@ function _tool_parameters(schema)
 end
 
 function _parse_tool(raw)
-    fn = get(raw, :function, get(raw, "function", raw))
-    name = String(get(fn, :name, get(fn, "name", "")))
-    desc = String(get(fn, :description, get(fn, "description", "")))
-    schema = get(fn, :parameters, get(fn, "parameters", nothing))
+    fn = get(raw, "function", get(raw, "function", raw))
+    name = String(get(fn, "name", get(fn, "name", "")))
+    desc = String(get(fn, "description", get(fn, "description", "")))
+    schema = get(fn, "parameters", get(fn, "parameters", nothing))
     return FlootyStreams.OllamaTool("function",
         FlootyStreams.OllamaFunction(name, desc, _tool_parameters(schema)))
 end
@@ -83,12 +98,12 @@ function _parse_tools(raw)
 end
 
 function _parse_tool_call(raw)
-    fn = get(raw, :function, get(raw, "function", raw))
-    name = String(get(fn, :name, get(fn, "name", "")))
-    args = get(fn, :arguments, get(fn, "arguments", Dict{String,Any}()))
+    fn = get(raw, "function", get(raw, "function", raw))
+    name = String(get(fn, "name", get(fn, "name", "")))
+    args = get(fn, "arguments", get(fn, "arguments", Dict{String,Any}()))
     if args isa AbstractString
         args = try
-            JSON3.read(args)
+            JSON.parse(args; dicttype = Dict{String,Any})
         catch
             Dict{String,Any}()
         end
@@ -98,7 +113,7 @@ function _parse_tool_call(raw)
     catch
         Dict{String,Any}()
     end
-    id = get(raw, :id, get(raw, "id", nothing))
+    id = get(raw, "id", get(raw, "id", nothing))
     data = Dict{String,Any}(
         "function" => Dict{String,Any}(
             "name" => name,
@@ -109,20 +124,46 @@ function _parse_tool_call(raw)
     return FlootyStreams.OllamaToolCall(data)
 end
 
+function _content_text(content)
+    content === nothing && return ""
+    content isa AbstractString && return String(content)
+    if content isa AbstractVector
+        io = IOBuffer()
+        for part in content
+            if part isa AbstractString
+                print(io, part)
+            else
+                text = get(part, "text", nothing)
+                text isa AbstractString && print(io, text)
+            end
+        end
+        return String(take!(io))
+    end
+    return string(content)
+end
+
+_string_or(value, default::AbstractString) =
+    value === nothing ? String(default) :
+    value isa AbstractString ? String(value) : string(value)
+
+_optional_string(value) =
+    value === nothing ? nothing :
+    value isa AbstractString ? String(value) : string(value)
+
 function _parse_message(raw)
-    tool_calls = get(raw, :tool_calls, get(raw, "tool_calls", nothing))
+    tool_calls = get(raw, "tool_calls", get(raw, "tool_calls", nothing))
     calls = tool_calls === nothing ? nothing :
             FlootyStreams.OllamaToolCall[_parse_tool_call(t) for t in tool_calls]
-    thinking = get(raw, :thinking, get(raw, "thinking", nothing))
-    content = get(raw, :content, get(raw, "content", ""))
-    role = get(raw, :role, get(raw, "role", "user"))
+    thinking = get(raw, "thinking", get(raw, "thinking", nothing))
+    content = get(raw, "content", get(raw, "content", ""))
+    role = get(raw, "role", get(raw, "role", "user"))
     return FlootyStreams.OllamaMessage(
-        role = role === nothing ? "user" : String(role),
-        content = content === nothing ? "" : String(content),
-        thinking = thinking === nothing ? nothing : String(thinking),
+        role = _string_or(role, "user"),
+        content = _content_text(content),
+        thinking = _optional_string(thinking),
         tool_calls = (calls === nothing || isempty(calls)) ? nothing : calls,
-        tool_name = get(raw, :tool_name, get(raw, "tool_name", nothing)),
-        tool_call_id = get(raw, :tool_call_id, get(raw, "tool_call_id", nothing)),
+        tool_name = _optional_string(get(raw, "tool_name", nothing)),
+        tool_call_id = _optional_string(get(raw, "tool_call_id", nothing)),
     )
 end
 
@@ -151,7 +192,7 @@ function _openai_tool_call(call)
         "type" => "function",
         "function" => Dict{String,Any}(
             "name" => String(name),
-            "arguments" => args isa AbstractString ? String(args) : JSON3.write(args),
+            "arguments" => args isa AbstractString ? String(args) : JSON.json(args),
         ),
     )
     id === nothing || (data["id"] = String(id))
@@ -195,14 +236,34 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
     if msg.tool_calls !== nothing && !isempty(msg.tool_calls)
         delta["tool_calls"] = [_openai_tool_call(c) for c in msg.tool_calls]
     end
+    # Ollama-shaped streams mark their terminal chunk with `done`; surface that
+    # as an OpenAI `finish_reason` so clients do not report
+    # "Stream ended without finish_reason".
+    finished = hasproperty(resp, :done) && resp.done === true
+    has_calls = msg.tool_calls !== nothing && !isempty(msg.tool_calls)
+    finish_reason = finished ? (has_calls ? "tool_calls" : "stop") : nothing
     payload = (
         id = id,
         object = "chat.completion.chunk",
         created = created,
         model = String(model),
-        choices = [(index = 0, delta = delta, finish_reason = nothing)],
+        choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
     )
-    write(http, "data: " * JSON3.write(payload) * "\n\n")
+    write(http, "data: " * JSON.json(payload) * "\n\n")
+    flush(http.stream)
+    return finish_reason !== nothing
+end
+
+function _write_openai_finish(http, model::AbstractString, id::AbstractString, created::Int,
+                              reason::AbstractString = "stop")
+    payload = (
+        id = id,
+        object = "chat.completion.chunk",
+        created = created,
+        model = String(model),
+        choices = [(index = 0, delta = Dict{String,Any}(), finish_reason = String(reason))],
+    )
+    write(http, "data: " * JSON.json(payload) * "\n\n")
     try
         flush(http.stream)
     catch
@@ -219,12 +280,43 @@ function _stream_openai(http, chunks, model::AbstractString; first=nothing, stat
     HTTP.startwrite(http)
     id = "chatcmpl-" * string(uuid4())
     created = round(Int, time())
-    first === nothing || _write_openai_chunk(http, first, model, id, created)
+    max_seconds = something(tryparse(Float64, get(ENV, "FLOOTY_MAX_GENERATION_SECONDS", "")),
+                            300.0)
+    deadline = time() + max(1.0, max_seconds)
+    try
+    saw_finish = false
+    saw_tool_calls = false
+    has_calls(resp) = hasproperty(resp, :message) &&
+                      resp.message.tool_calls !== nothing &&
+                      !isempty(resp.message.tool_calls)
+    if first !== nothing
+        saw_tool_calls |= has_calls(first)
+        saw_finish |= _write_openai_chunk(http, first, model, id, created)
+    end
     rest = Iterators.rest(chunks, state)
     for resp in rest
-        _write_openai_chunk(http, resp, model, id, created)
+        if time() > deadline
+            break
+        end
+        saw_tool_calls |= has_calls(resp)
+        saw_finish |= _write_openai_chunk(http, resp, model, id, created)
     end
+    # Some upstream streams close without a terminal chunk carrying
+    # finish_reason. Emit one so OpenAI-compatible clients know the stream
+    # completed normally.
+    saw_finish || _write_openai_finish(http, model, id, created,
+                                       saw_tool_calls ? "tool_calls" : "stop")
     write(http, "data: [DONE]\n\n")
+    finally
+        # Closing the upstream channel aborts the hub request when the client
+        # disconnects, instead of letting the model generate for nobody.
+        if chunks isa Channel
+            try
+                close(chunks)
+            catch
+            end
+        end
+    end
     return nothing
 end
 
@@ -243,11 +335,8 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
 end
 
 function _write_ollama_chunk(http, resp)
-    write(http, JSON3.write(resp) * "\n")
-    try
-        flush(http.stream)
-    catch
-    end
+    write(http, JSON.json(resp) * "\n")
+    flush(http.stream)
     return nothing
 end
 
@@ -271,13 +360,13 @@ function _send_chat_error(http, resp)
 end
 
 function _handle_ollama_chat(service::NodeService, http, body::AbstractString)
-    data = JSON3.read(body)
-    model = String(get(data, :model, ""))
-    messages = _parse_messages(get(data, :messages, nothing))
-    stream = Bool(get(data, :stream, false))
-    format = _ordered(get(data, :format, nothing))
-    options = _json_dict(get(data, :options, nothing))
-    tools = _parse_tools(get(data, :tools, nothing))
+    data = JSON.parse(body; dicttype = Dict{String,Any})
+    model = String(get(data, "model", ""))
+    messages = _parse_messages(get(data, "messages", nothing))
+    stream = Bool(get(data, "stream", false))
+    format = _ordered(get(data, "format", nothing))
+    options = _json_dict(get(data, "options", nothing))
+    tools = _parse_tools(get(data, "tools", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, stream,
                               format, isempty(options) ? nothing : options, tools)
     if stream && resp isa Channel
@@ -292,16 +381,16 @@ function _handle_ollama_chat(service::NodeService, http, body::AbstractString)
 end
 
 function _handle_ollama_generate(service::NodeService, http, body::AbstractString)
-    data = JSON3.read(body)
-    model = String(get(data, :model, ""))
-    prompt = String(get(data, :prompt, ""))
-    system = get(data, :system, nothing)
+    data = JSON.parse(body; dicttype = Dict{String,Any})
+    model = String(get(data, "model", ""))
+    prompt = String(get(data, "prompt", ""))
+    system = get(data, "system", nothing)
     messages = FlootyStreams.OllamaMessage[]
     system === nothing || push!(messages, FlootyStreams.OllamaMessage(role="system", content=String(system)))
     push!(messages, FlootyStreams.OllamaMessage(role="user", content=prompt))
-    options = _json_dict(get(data, :options, nothing))
+    options = _json_dict(get(data, "options", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, false,
-                              _ordered(get(data, :format, nothing)),
+                              _ordered(get(data, "format", nothing)),
                               isempty(options) ? nothing : options, nothing)
     _send_chat_error(http, resp) && return nothing
     return _send_json(http, 200, (
@@ -315,16 +404,16 @@ function _handle_ollama_generate(service::NodeService, http, body::AbstractStrin
 end
 
 function _handle_openai_chat(service::NodeService, http, body::AbstractString)
-    data = JSON3.read(body)
-    model = String(get(data, :model, ""))
-    messages = _parse_messages(get(data, :messages, nothing))
-    stream = Bool(get(data, :stream, false))
+    data = JSON.parse(body; dicttype = Dict{String,Any})
+    model = String(get(data, "model", ""))
+    messages = _parse_messages(get(data, "messages", nothing))
+    stream = Bool(get(data, "stream", false))
     options = Dict{String,Any}()
-    temp = get(data, :temperature, nothing)
+    temp = get(data, "temperature", nothing)
     temp === nothing || (options["temperature"] = temp)
-    max_tokens = get(data, :max_tokens, nothing)
+    max_tokens = get(data, "max_tokens", nothing)
     max_tokens === nothing || (options["num_predict"] = max_tokens)
-    tools = _parse_tools(get(data, :tools, nothing))
+    tools = _parse_tools(get(data, "tools", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, stream,
                               nothing, isempty(options) ? nothing : options, tools)
     if stream && resp isa Channel
@@ -419,20 +508,28 @@ function handle_node_http(service::NodeService, http)
             return _handle_openai_chat(service, http, body)
         elseif method == "GET" && path == "/control/status"
             return _send_json(http, 200, node_status(service))
+        elseif method == "GET" && path == "/control/ticket"
+            return _send_json(http, 200, (ticket = node_ticket(service),))
         elseif method == "GET" && path == "/control/models"
             return _send_json(http, 200, (
                 models = [_model_status(m) for m in node_models(service)],
             ))
         elseif method == "POST" && path == "/control/join"
-            data = JSON3.read(body)
-            ticket = String(get(data, :ticket, ""))
+            data = JSON.parse(body; dicttype = Dict{String,Any})
+            ticket = String(get(data, "ticket", ""))
             isempty(ticket) && return _send_json(http, 400, (error = "ticket is required",))
-            ok = join_network!(service, ticket)
-            return _send_json(http, ok ? 200 : 502, (ok = ok, status = node_status(service)))
+            @async begin
+                try
+                    join_network!(service, ticket)
+                catch err
+                    @warn "[FlootyCore] async join failed" exception = err
+                end
+            end
+            return _send_json(http, 200, (ok = true, joining = true, status = node_status(service)))
         elseif method == "POST" && path == "/control/share"
-            data = JSON3.read(body)
-            auth = String(get(data, :auth, service.config.zrok_auth))
-            name = String(get(data, :name, service.config.zrok_name))
+            data = JSON.parse(body; dicttype = Dict{String,Any})
+            auth = String(get(data, "auth", service.config.zrok_auth))
+            name = String(get(data, "name", service.config.zrok_name))
             url = start_share!(service; auth=auth, name=name)
             return _send_json(http, isempty(url) ? 502 : 200,
                               (url = url, token = service.share_token))
@@ -443,6 +540,10 @@ function handle_node_http(service::NodeService, http)
             return _send_json(http, 404, (error = "unknown route: $method $path",))
         end
     catch e
+        if _client_disconnected(e)
+            @debug "[FlootyCore] client disconnected during request" method path
+            return nothing
+        end
         @error "[FlootyCore] HTTP request failed" method path exception=(e, catch_backtrace())
         return _send_json(http, 500, (error = sprint(showerror, e),))
     end
