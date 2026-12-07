@@ -154,8 +154,28 @@ function _parse_message(raw)
     tool_calls = get(raw, "tool_calls", get(raw, "tool_calls", nothing))
     calls = tool_calls === nothing ? nothing :
             FlootyStreams.OllamaToolCall[_parse_tool_call(t) for t in tool_calls]
-    thinking = get(raw, "thinking", get(raw, "thinking", nothing))
+    # OpenAI-compatible clients (including Pi) replay assistant reasoning in
+    # `reasoning_content`; Qwen4's preserve_thinking mode requires it.
+    thinking = get(raw, "reasoning_content", get(raw, "thinking", nothing))
     content = get(raw, "content", get(raw, "content", ""))
+    if content isa AbstractVector
+        text = IOBuffer()
+        for part in content
+            ptype = String(get(part, "type", ""))
+            if ptype == "thinking"
+                piece = String(get(part, "thinking", get(part, "text", "")))
+                thinking = isempty(String(thinking === nothing ? "" : thinking)) ?
+                           piece : string(thinking, piece)
+            elseif ptype in ("toolCall", "tool_call")
+                call = _parse_tool_call(part)
+                calls = calls === nothing ? FlootyStreams.OllamaToolCall[] : calls
+                push!(calls, call)
+            elseif ptype in ("text", "input_text")
+                print(text, get(part, "text", ""))
+            end
+        end
+        content = String(take!(text))
+    end
     role = get(raw, "role", get(raw, "role", "user"))
     return FlootyStreams.OllamaMessage(
         role = _string_or(role, "user"),
@@ -234,7 +254,13 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
     msg.content === nothing || (delta["content"] = msg.content)
     msg.thinking === nothing || (delta["reasoning_content"] = msg.thinking)
     if msg.tool_calls !== nothing && !isempty(msg.tool_calls)
-        delta["tool_calls"] = [_openai_tool_call(c) for c in msg.tool_calls]
+        calls = Dict{String,Any}[]
+        for (i, c) in enumerate(msg.tool_calls)
+            item = _openai_tool_call(c)
+            item["index"] = i - 1
+            push!(calls, item)
+        end
+        delta["tool_calls"] = calls
     end
     # Ollama-shaped streams mark their terminal chunk with `done`; surface that
     # as an OpenAI `finish_reason` so clients do not report
@@ -411,7 +437,18 @@ function _handle_openai_chat(service::NodeService, http, body::AbstractString)
     options = Dict{String,Any}()
     temp = get(data, "temperature", nothing)
     temp === nothing || (options["temperature"] = temp)
-    max_tokens = get(data, "max_tokens", nothing)
+    # OpenAI's newer field takes precedence; some clients still send max_tokens.
+    max_tokens = get(data, "max_completion_tokens",
+                     get(data, "max_tokens", nothing))
+    if max_tokens isa Number && max_tokens <= 1
+        return _send_json(http, 400, (error = (
+            message = "max_completion_tokens=$(max_tokens) leaves no room for a " *
+                      "response; the conversation context is nearly full. " *
+                      "Start a new session or compact the conversation.",
+            type = "invalid_request_error",
+            code = "context_length_exceeded",
+        ),))
+    end
     max_tokens === nothing || (options["num_predict"] = max_tokens)
     tools = _parse_tools(get(data, "tools", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, stream,
