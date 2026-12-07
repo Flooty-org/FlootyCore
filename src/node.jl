@@ -13,7 +13,7 @@ Base.@kwdef mutable struct NodeConfig
     port::Int = 8081
     hub_host::String = "127.0.0.1"
     hub_port::Int = 4434
-    hub_ctx::Int = 8192
+    hub_ctx::Int = 0
     hub_gpu_layers::Int = 99
     hub_threads::Int = 4
     hub_idle_unload::Int = 0
@@ -192,11 +192,7 @@ function ensure_hub!(service::NodeService)
     cmd = _hub_command(binary, config)
     # The flootyhub shim may pin a Julia path from an older Juliaup install.
     # Point it at this process's Julia so a Julia upgrade does not break the Hub.
-    hub_env = copy(ENV)
-    hub_env["JULIA_APPS_JULIA_CMD"] = joinpath(Sys.BINDIR, "julia")
-    hub_env["FLOOTY_MAX_GENERATION_SECONDS"] =
-        get(ENV, "FLOOTY_MAX_GENERATION_SECONDS", "120")
-    cmd = setenv(cmd, hub_env)
+    cmd = setenv(cmd, "JULIA_APPS_JULIA_CMD" => joinpath(Sys.BINDIR, "julia"))
     service.hub_process = run(pipeline(cmd, stdout=log, stderr=log); wait=false)
     service.hub_log = log
     service.hub_owned = true

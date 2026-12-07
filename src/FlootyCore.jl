@@ -2,7 +2,7 @@ module FlootyCore
 
 using Dates
 using UUIDs
-using JSON3
+using JSON
 using Logging
 
 # Log level is now controlled by the --log-level CLI option.
@@ -22,7 +22,7 @@ using FlootyBase
 using FlootyStreams
 import FlootyHub
 using HTTP
-using JSON3
+using JSON
 using NamedPorts
 using Sockets
 
@@ -33,7 +33,7 @@ include("httpapi.jl")
 
 export ServerConfig, run_server
 export CoreProtocolHandler, CoreModel
-export NodeConfig, NodeService, start_node!, stop_node!, node_status, node_models,
+export NodeConfig, NodeService, start_node!, stop_node!, node_status, node_models, node_ticket,
        node_http_handler, join_network!, start_share!, stop_share!
 
 struct ServerConfig
@@ -296,8 +296,8 @@ function handle_send_message(handler::CoreProtocolHandler, req::SendMessageReque
                 @error "handle_send_message: chat failed" error=e
                 error_msg = "Error: $(sprint(showerror, e))"
                 prov = provider(agent)
-                error_tool_msg = create_message(prov, "tool", error_msg)
-                FlootyAbstract.add_message!(agent.context, error_tool_msg)
+                error_msg_obj = create_message(prov, "assistant", error_msg)
+                FlootyAbstract.add_message!(agent.context, error_msg_obj)
                 # Broadcast stream-complete with error content so all clients see the failure
                 if model.active_server !== nothing && !isempty(model.active_server.connections)
                     broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), error_msg, now()))
@@ -376,7 +376,7 @@ function _stream_response(model::CoreModel, session::Session, agent)
         msg_content = content(last_msg)
         msg_content = msg_content === nothing ? "" : msg_content
 
-        broadcast_message(model, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
+        broadcast_message(model, StreamChunkEvent("stream_chunk", msg_content, "", string(session.id), now()))
         broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
         @info "_stream_response: stream events broadcasted"
 
@@ -387,7 +387,7 @@ function _stream_response(model::CoreModel, session::Session, agent)
         if agent !== nothing
             try
                 prov = provider(agent)
-                error_msg_obj = create_message(prov, "tool", error_msg)
+                error_msg_obj = create_message(prov, "assistant", error_msg)
                 FlootyAbstract.add_message!(agent.context, error_msg_obj)
             catch
                 # Ignore errors when adding error message
@@ -551,42 +551,24 @@ function handle_set_workspace(handler::CoreProtocolHandler, req::SetWorkspaceReq
 end
 
 function handle_list_models(handler::CoreProtocolHandler, req::ListModelsRequest)
+    service = GLOBAL_NODE_SERVICE[]
+    if service !== nothing && service.router !== nothing
+        all_models = ModelInfo[m.backend === :local ?
+                              ModelInfo(m.name, "hub") :
+                              ModelInfo(m.name, "compute")
+                              for m in node_models(service)]
+        !isempty(all_models) && return ListModelsResponse("models_list", "all", all_models, now())
+    end
+
     all_models = ModelInfo[]
 
     # Define providers to query
     # Only query P2P providers if they're actually running
     providers = [
-        (:ollama, Dict{Symbol,Any}(:baseURL => "http://localhost:11434")),
+        (:ollama, Dict{Symbol,Any}(:baseURL => "http://127.0.0.1:11434")),
         (:openai, Dict{Symbol,Any}(:baseURL => "https://inference.poolside.ai/v1", :apiKey => get(ENV, "POOLSIDE_API_KEY", get(ENV, "OPENAI_API_KEY", "")), :timeout => 120)),
         (:chutes, Dict{Symbol,Any}(:baseURL => "https://llm.chutes.ai", :apiKey => get(ENV, "CHUTES_API_TOKEN", ""))),
     ]
-    
-    # Add PeerCompute only if it's running
-    pc = FlootyStreams.GLOBAL_PROVIDER[]
-    if pc !== nothing && pc.node_running
-        push!(providers, (:peercompute, Dict{Symbol,Any}()))
-        @info "Including PeerCompute in model discovery"
-    else
-        @info "PeerCompute not running" provider_exists=(pc !== nothing) node_running=(pc !== nothing ? pc.node_running : false)
-    end
-    
-    # Add KnotCompute only if it's running
-    kc = FlootyStreams.GLOBAL_KNOTCOMPUTE_PROVIDER[]
-    if kc !== nothing && kc.nodeRunning
-        push!(providers, (:knotcompute, Dict{Symbol,Any}()))
-        @info "Including KnotCompute in model discovery"
-    else
-        @info "KnotCompute not running" provider_exists=(kc !== nothing) node_running=(kc !== nothing ? kc.nodeRunning : false)
-    end
-    
-    # Add BareLibP2P only if it's running
-    bl = FlootyStreams.GLOBAL_BARELIBP2P_PROVIDER[]
-    if bl !== nothing && bl.node_running
-        push!(providers, (:barelibp2p, Dict{Symbol,Any}()))
-        @info "Including BareLibP2P in model discovery"
-    else
-        @info "BareLibP2P not running" provider_exists=(bl !== nothing) node_running=(bl !== nothing ? bl.node_running : false)
-    end
     
     @info "Providers to query" providers=[p[1] for p in providers]
 
@@ -624,7 +606,7 @@ end
 function handle_save_sessions(handler::CoreProtocolHandler, req::SaveSessionsRequest, model::CoreModel)
     # Sessions are auto-saved via FlootySessions persistence
     count = length(list_sessions(model.manager))
-    return SaveSessionsResponse("sessions_saved", count, now())
+    return SaveSessionsResponse("save_complete", count, now())
 end
 
 function handle_set_model(handler::CoreProtocolHandler, req::SetModelRequest, model::CoreModel)
@@ -1050,7 +1032,7 @@ function _continue_after_tool(model::CoreModel, session::Session, agent)
         # No more tool calls - stream the response content
         msg_content = msg_content === nothing ? "" : msg_content
 
-        broadcast_message(model, StreamChunkEvent("stream_chunk", msg_content, string(session.id), now()))
+        broadcast_message(model, StreamChunkEvent("stream_chunk", msg_content, "", string(session.id), now()))
         broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), msg_content, now()))
 
     catch e
@@ -1093,8 +1075,8 @@ function handle_edit_and_regenerate(handler::CoreProtocolHandler, req::EditAndRe
         catch e
             @error "handle_edit_and_regenerate: chat failed" error=e
             prov = provider(agent)
-            error_tool_msg = create_message(prov, "tool", "Edit-and-regenerate failed: $e")
-            FlootyAbstract.add_message!(agent.context, error_tool_msg)
+            error_msg_obj = create_message(prov, "assistant", "Edit-and-regenerate failed: $e")
+            FlootyAbstract.add_message!(agent.context, error_msg_obj)
             if model.active_server !== nothing && !isempty(model.active_server.connections)
                 broadcast_message(model, StreamCompleteEvent("stream_complete", string(session.id), "", now()))
             end
@@ -1418,6 +1400,7 @@ function _print_node_help()
     println("  --hub-idle-unload SEC    Unload idle Hub models after SEC seconds (0 = off)")
     println("  --hub-api-key KEY        Bearer token for FlootyHub")
     println("  --no-serve-models        Do not expose local GGUF models")
+    println("  --no-compute             Run local-only; do not start P2P Compute")
     println("  --bootstrap-peer ADDR    Bootstrap peer (repeatable)")
     println("  --bootstrap-addr ADDR    Comma-separated bootstrap peers")
     println("  --membership-secret S    Shared P2P membership secret")
@@ -1443,6 +1426,7 @@ function _run_node_main(ARGS)
     hub_idle_unload = 0
     hub_api_key = ""
     serve_models = true
+    compute = true
     bootstrap_peers = String[]
     membership_secret_value = ""
     enable_mdns = true
@@ -1488,6 +1472,12 @@ function _run_node_main(ARGS)
             i += 1
         elseif arg == "--serve-models"
             serve_models = true
+            i += 1
+        elseif arg == "--no-compute"
+            compute = false
+            i += 1
+        elseif arg == "--compute"
+            compute = true
             i += 1
         elseif arg == "--bootstrap-peer" && i + 1 <= length(ARGS)
             push!(bootstrap_peers, ARGS[i+1])
@@ -1543,6 +1533,7 @@ function _run_node_main(ARGS)
                     hub_idle_unload=hub_idle_unload,
                     hub_api_key=hub_api_key,
                     serve_models=serve_models,
+                    compute=compute,
                     bootstrap_peers=bootstrap_peers,
                     membership_secret=membership_secret_value,
                     enable_mdns=enable_mdns, enable_relay=enable_relay,
