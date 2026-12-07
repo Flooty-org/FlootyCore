@@ -154,28 +154,8 @@ function _parse_message(raw)
     tool_calls = get(raw, "tool_calls", get(raw, "tool_calls", nothing))
     calls = tool_calls === nothing ? nothing :
             FlootyStreams.OllamaToolCall[_parse_tool_call(t) for t in tool_calls]
-    # OpenAI-compatible clients (including Pi) replay assistant reasoning in
-    # `reasoning_content`; Qwen4's preserve_thinking mode requires it.
-    thinking = get(raw, "reasoning_content", get(raw, "thinking", nothing))
+    thinking = get(raw, "thinking", get(raw, "thinking", nothing))
     content = get(raw, "content", get(raw, "content", ""))
-    if content isa AbstractVector
-        text = IOBuffer()
-        for part in content
-            ptype = String(get(part, "type", ""))
-            if ptype == "thinking"
-                piece = String(get(part, "thinking", get(part, "text", "")))
-                thinking = isempty(String(thinking === nothing ? "" : thinking)) ?
-                           piece : string(thinking, piece)
-            elseif ptype in ("toolCall", "tool_call")
-                call = _parse_tool_call(part)
-                calls = calls === nothing ? FlootyStreams.OllamaToolCall[] : calls
-                push!(calls, call)
-            elseif ptype in ("text", "input_text")
-                print(text, get(part, "text", ""))
-            end
-        end
-        content = String(take!(text))
-    end
     role = get(raw, "role", get(raw, "role", "user"))
     return FlootyStreams.OllamaMessage(
         role = _string_or(role, "user"),
@@ -254,40 +234,14 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
     msg.content === nothing || (delta["content"] = msg.content)
     msg.thinking === nothing || (delta["reasoning_content"] = msg.thinking)
     if msg.tool_calls !== nothing && !isempty(msg.tool_calls)
-        calls = Dict{String,Any}[]
-        for (i, c) in enumerate(msg.tool_calls)
-            item = _openai_tool_call(c)
-            item["index"] = i - 1
-            push!(calls, item)
-        end
-        delta["tool_calls"] = calls
+        delta["tool_calls"] = [_openai_tool_call(c) for c in msg.tool_calls]
     end
-    # Ollama-shaped streams mark their terminal chunk with `done`; surface that
-    # as an OpenAI `finish_reason` so clients do not report
-    # "Stream ended without finish_reason".
-    finished = hasproperty(resp, :done) && resp.done === true
-    has_calls = msg.tool_calls !== nothing && !isempty(msg.tool_calls)
-    finish_reason = finished ? (has_calls ? "tool_calls" : "stop") : nothing
     payload = (
         id = id,
         object = "chat.completion.chunk",
         created = created,
         model = String(model),
-        choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
-    )
-    write(http, "data: " * JSON.json(payload) * "\n\n")
-    flush(http.stream)
-    return finish_reason !== nothing
-end
-
-function _write_openai_finish(http, model::AbstractString, id::AbstractString, created::Int,
-                              reason::AbstractString = "stop")
-    payload = (
-        id = id,
-        object = "chat.completion.chunk",
-        created = created,
-        model = String(model),
-        choices = [(index = 0, delta = Dict{String,Any}(), finish_reason = String(reason))],
+        choices = [(index = 0, delta = delta, finish_reason = nothing)],
     )
     write(http, "data: " * JSON.json(payload) * "\n\n")
     try
@@ -306,43 +260,12 @@ function _stream_openai(http, chunks, model::AbstractString; first=nothing, stat
     HTTP.startwrite(http)
     id = "chatcmpl-" * string(uuid4())
     created = round(Int, time())
-    max_seconds = something(tryparse(Float64, get(ENV, "FLOOTY_MAX_GENERATION_SECONDS", "")),
-                            300.0)
-    deadline = time() + max(1.0, max_seconds)
-    try
-    saw_finish = false
-    saw_tool_calls = false
-    has_calls(resp) = hasproperty(resp, :message) &&
-                      resp.message.tool_calls !== nothing &&
-                      !isempty(resp.message.tool_calls)
-    if first !== nothing
-        saw_tool_calls |= has_calls(first)
-        saw_finish |= _write_openai_chunk(http, first, model, id, created)
-    end
+    first === nothing || _write_openai_chunk(http, first, model, id, created)
     rest = Iterators.rest(chunks, state)
     for resp in rest
-        if time() > deadline
-            break
-        end
-        saw_tool_calls |= has_calls(resp)
-        saw_finish |= _write_openai_chunk(http, resp, model, id, created)
+        _write_openai_chunk(http, resp, model, id, created)
     end
-    # Some upstream streams close without a terminal chunk carrying
-    # finish_reason. Emit one so OpenAI-compatible clients know the stream
-    # completed normally.
-    saw_finish || _write_openai_finish(http, model, id, created,
-                                       saw_tool_calls ? "tool_calls" : "stop")
     write(http, "data: [DONE]\n\n")
-    finally
-        # Closing the upstream channel aborts the hub request when the client
-        # disconnects, instead of letting the model generate for nobody.
-        if chunks isa Channel
-            try
-                close(chunks)
-            catch
-            end
-        end
-    end
     return nothing
 end
 
@@ -362,7 +285,10 @@ end
 
 function _write_ollama_chunk(http, resp)
     write(http, JSON.json(resp) * "\n")
-    flush(http.stream)
+    try
+        flush(http.stream)
+    catch
+    end
     return nothing
 end
 
@@ -437,18 +363,7 @@ function _handle_openai_chat(service::NodeService, http, body::AbstractString)
     options = Dict{String,Any}()
     temp = get(data, "temperature", nothing)
     temp === nothing || (options["temperature"] = temp)
-    # OpenAI's newer field takes precedence; some clients still send max_tokens.
-    max_tokens = get(data, "max_completion_tokens",
-                     get(data, "max_tokens", nothing))
-    if max_tokens isa Number && max_tokens <= 1
-        return _send_json(http, 400, (error = (
-            message = "max_completion_tokens=$(max_tokens) leaves no room for a " *
-                      "response; the conversation context is nearly full. " *
-                      "Start a new session or compact the conversation.",
-            type = "invalid_request_error",
-            code = "context_length_exceeded",
-        ),))
-    end
+    max_tokens = get(data, "max_tokens", nothing)
     max_tokens === nothing || (options["num_predict"] = max_tokens)
     tools = _parse_tools(get(data, "tools", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, stream,
@@ -506,6 +421,31 @@ function node_http_handler(service::NodeService)
     return http -> handle_node_http(service, http)
 end
 
+_hub_root(config::NodeConfig) = replace(_hub_openai_base(config), r"/v1$" => "")
+
+# Forward a control call to this node's Hub (settings / cache stats) so clients
+# read/set the model runtime through the node they already talk to, instead of
+# the Hub's separate port.
+function _hub_proxy_json(service, http, method::AbstractString, hub_path::AbstractString,
+                         body = nothing)
+    url = _hub_root(service.config) * hub_path
+    resp = try
+        method == "GET" ?
+            HTTP.get(url; readtimeout = 15_000, retry = false) :
+            HTTP.post(url, ["Content-Type" => "application/json"],
+                      body === nothing ? "{}" : String(body);
+                      readtimeout = 15_000, retry = false)
+    catch e
+        return _send_json(http, 502, (error = "hub unreachable: " * sprint(showerror, e),))
+    end
+    parsed = try
+        JSON.parse(String(resp.body); dicttype = Dict{String,Any})
+    catch
+        (raw = String(resp.body),)
+    end
+    return _send_json(http, Int(resp.status), parsed)
+end
+
 function handle_node_http(service::NodeService, http)
     req = http.message
     method = req.method
@@ -551,6 +491,14 @@ function handle_node_http(service::NodeService, http)
             return _send_json(http, 200, (
                 models = [_model_status(m) for m in node_models(service)],
             ))
+        elseif method == "GET" && path == "/control/settings"
+            return _hub_proxy_json(service, http, "GET", "/api/model/settings")
+        elseif method == "POST" && path == "/control/settings"
+            return _hub_proxy_json(service, http, "POST", "/api/model/settings", body)
+        elseif method == "POST" && path == "/control/settings/reset"
+            return _hub_proxy_json(service, http, "POST", "/api/model/settings/reset", "{}")
+        elseif method == "GET" && path == "/control/cache"
+            return _hub_proxy_json(service, http, "GET", "/api/model/cache/stats")
         elseif method == "POST" && path == "/control/join"
             data = JSON.parse(body; dicttype = Dict{String,Any})
             ticket = String(get(data, "ticket", ""))
