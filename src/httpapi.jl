@@ -427,8 +427,13 @@ _hub_root(config::NodeConfig) = replace(_hub_openai_base(config), r"/v1$" => "")
 # read/set the model runtime through the node they already talk to, instead of
 # the Hub's separate port.
 function _hub_proxy_json(service, http, method::AbstractString, hub_path::AbstractString,
-                         body = nothing)
-    url = _hub_root(service.config) * hub_path
+                         node_path::AbstractString, body = nothing)
+    # Optional relay: when FLOOTY_CONTROL_URL points at ANOTHER node (e.g. an SSH
+    # tunnel to the remote node that owns the model), forward to that node's
+    # own control route so settings/cache reach the remote peer's Hub.
+    override = strip(get(ENV, "FLOOTY_CONTROL_URL", ""))
+    url = isempty(override) ? (_hub_root(service.config) * hub_path) :
+                              (rstrip(override, '/') * node_path)
     resp = try
         method == "GET" ?
             HTTP.get(url; readtimeout = 15_000, retry = false) :
@@ -492,13 +497,13 @@ function handle_node_http(service::NodeService, http)
                 models = [_model_status(m) for m in node_models(service)],
             ))
         elseif method == "GET" && path == "/control/settings"
-            return _hub_proxy_json(service, http, "GET", "/api/model/settings")
+            return _hub_proxy_json(service, http, "GET", "/api/model/settings", "/control/settings")
         elseif method == "POST" && path == "/control/settings"
-            return _hub_proxy_json(service, http, "POST", "/api/model/settings", body)
+            return _hub_proxy_json(service, http, "POST", "/api/model/settings", "/control/settings", body)
         elseif method == "POST" && path == "/control/settings/reset"
-            return _hub_proxy_json(service, http, "POST", "/api/model/settings/reset", "{}")
+            return _hub_proxy_json(service, http, "POST", "/api/model/settings/reset", "/control/settings/reset", "{}")
         elseif method == "GET" && path == "/control/cache"
-            return _hub_proxy_json(service, http, "GET", "/api/model/cache/stats")
+            return _hub_proxy_json(service, http, "GET", "/api/model/cache/stats", "/control/cache")
         elseif method == "POST" && path == "/control/join"
             data = JSON.parse(body; dicttype = Dict{String,Any})
             ticket = String(get(data, "ticket", ""))
