@@ -504,6 +504,11 @@ function handle_node_http(service::NodeService, http)
             return _hub_proxy_json(service, http, "POST", "/api/model/settings/reset", "/control/settings/reset", "{}")
         elseif method == "GET" && path == "/control/cache"
             return _hub_proxy_json(service, http, "GET", "/api/model/cache/stats", "/control/cache")
+        elseif method == "GET" && path == "/control/slots"
+            return _hub_proxy_json(service, http, "GET", "/api/model/slots", "/control/slots")
+        elseif method == "POST" && (path == "/control/slots/clear" || path == "/control/cache/clear")
+            return _hub_proxy_json(service, http, "POST", "/api/model/cache/clear",
+                                   path, body)
         elseif method == "POST" && path == "/control/join"
             data = JSON.parse(body; dicttype = Dict{String,Any})
             ticket = String(get(data, "ticket", ""))
