@@ -299,9 +299,10 @@ function ensure_compute!(service::NodeService)
         ann = [Dict("name" => String(e.name),
                     "roles" => String[String(r) for r in e.roles])
                for e in entries if FlootyHub.model_available(e)]
-        FlootyStreams.announce_models!(compute, ann)
+        ok = FlootyStreams.announce_models!(compute, ann)
+        @info "[FlootyCore] announced model roles" count = length(ann) ok = ok entries = ann
     catch err
-        @debug "[FlootyCore] announce model roles failed" exception = err
+        @warn "[FlootyCore] announce model roles failed" exception = err
     end
     service.ticket = _read_node_ticket(compute)
     service.router = FlootyStreams.RouterProvider(
