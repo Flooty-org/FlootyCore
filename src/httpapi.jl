@@ -496,6 +496,23 @@ function handle_node_http(service::NodeService, http)
             return _handle_ollama_generate(service, http, body)
         elseif method == "GET" && path == "/v1/models"
             return _send_json(http, 200, _openai_models(service))
+        elseif method == "POST" && (path == "/v1/systemone" || path == "/api/systemone")
+            data = try
+                JSON.parse(body; dicttype = Dict{String,Any})
+            catch
+                return _send_json(http, 400, (error = "invalid JSON",))
+            end
+            model = String(get(data, "model", ""))
+            questions = get(data, "questions", nothing)
+            questions isa AbstractDict ||
+                return _send_json(http, 400, (error = "questions (object) is required",))
+            resp = try
+                FlootyStreams.systemone(_router(service), model,
+                                        get(data, "state", nothing), questions)
+            catch err
+                return _send_json(http, 400, (error = sprint(showerror, err),))
+            end
+            return _send_json(http, 200, resp)
         elseif method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")
             return _handle_openai_chat(service, http, body)
         elseif method == "GET" && path == "/control/status"
