@@ -294,6 +294,15 @@ function ensure_compute!(service::NodeService)
         @warn "[FlootyCore] P2P transport unavailable; continuing local-only"
     end
     service.compute = compute
+    started && try
+        entries = FlootyHub.installed_models()
+        ann = [Dict("name" => String(e.name),
+                    "roles" => String[String(r) for r in e.roles])
+               for e in entries if FlootyHub.model_available(e)]
+        FlootyStreams.announce_models!(compute, ann)
+    catch err
+        @debug "[FlootyCore] announce model roles failed" exception = err
+    end
     service.ticket = _read_node_ticket(compute)
     service.router = FlootyStreams.RouterProvider(
         local_provider=service.local_provider,
@@ -378,14 +387,23 @@ function node_models(service::NodeService)
 end
 
 function _model_roles(m::FlootyStreams.RouterModel)
-    m.backend == :local || return String[]
-    entry = try
-        FlootyHub.model_entry(m.model)
-    catch
-        nothing
+    if m.backend == :local
+        entry = try
+            FlootyHub.model_entry(m.model)
+        catch
+            nothing
+        end
+        entry === nothing && return String[]
+        return String[String(r) for r in entry.roles]
     end
-    entry === nothing && return String[]
-    return String[String(r) for r in entry.roles]
+    # Remote/p2p: roles advertised by the peer for this model.
+    pid = m.peer_id === nothing ? "" : String(m.peer_id)
+    isempty(pid) && return String[]
+    return try
+        get(FlootyStreams.peer_model_roles(pid), String(m.model), String[])
+    catch
+        String[]
+    end
 end
 
 function _model_status(m::FlootyStreams.RouterModel)
