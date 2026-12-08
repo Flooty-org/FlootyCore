@@ -423,6 +423,16 @@ end
 
 _hub_root(config::NodeConfig) = replace(_hub_openai_base(config), r"/v1$" => "")
 
+"GET a JSON object, returning an error dict instead of throwing."
+function _fetch_json(url::AbstractString)
+    try
+        r = HTTP.get(url; readtimeout = 15_000, retry = false)
+        return JSON.parse(String(r.body); dicttype = Dict{String,Any})
+    catch err
+        return Dict{String,Any}("error" => sprint(showerror, err))
+    end
+end
+
 # Forward a control call to this node's Hub (settings / cache stats) so clients
 # read/set the model runtime through the node they already talk to, instead of
 # the Hub's separate port.
@@ -505,7 +515,31 @@ function handle_node_http(service::NodeService, http)
         elseif method == "GET" && path == "/control/cache"
             return _hub_proxy_json(service, http, "GET", "/api/model/cache/stats", "/control/cache")
         elseif method == "GET" && path == "/control/slots"
-            return _hub_proxy_json(service, http, "GET", "/api/model/slots", "/control/slots")
+            # Unified report: a real llama-server's native /props+/slots when
+            # present, else the FlootyHub /api/model/slots. Relay when a remote
+            # control URL is configured (the remote node answers for its backend).
+            override = strip(get(ENV, "FLOOTY_CONTROL_URL", ""))
+            if !isempty(override)
+                return _send_json(http, 200, _fetch_json(rstrip(override, '/') * "/control/slots"))
+            end
+            report = try
+                FlootyStreams.llamacpp_slot_report(_hub_root(service.config))
+            catch err
+                Dict{String,Any}("backend" => "error", "available" => false,
+                                 "error" => sprint(showerror, err))
+            end
+            return _send_json(http, 200, report)
+        elseif method == "GET" && path == "/control/props"
+            override = strip(get(ENV, "FLOOTY_CONTROL_URL", ""))
+            base = isempty(override) ? _hub_root(service.config) : rstrip(override, '/')
+            isempty(override) ||
+                return _send_json(http, 200, _fetch_json(base * "/control/props"))
+            props = try
+                FlootyStreams.llamacpp_props(FlootyStreams.LlamaCppNative(baseURL = base))
+            catch
+                nothing
+            end
+            return _send_json(http, 200, (available = props !== nothing, props = props))
         elseif method == "POST" && path == "/control/slots/restore"
             return _hub_proxy_json(service, http, "POST", "/api/model/slots/restore",
                                    "/control/slots/restore", body)
