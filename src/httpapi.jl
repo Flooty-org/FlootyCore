@@ -506,6 +506,12 @@ function handle_node_http(service::NodeService, http)
             return _hub_proxy_json(service, http, "GET", "/api/model/cache/stats", "/control/cache")
         elseif method == "GET" && path == "/control/slots"
             return _hub_proxy_json(service, http, "GET", "/api/model/slots", "/control/slots")
+        elseif method == "POST" && path == "/control/slots/restore"
+            return _hub_proxy_json(service, http, "POST", "/api/model/slots/restore",
+                                   "/control/slots/restore", body)
+        elseif method == "POST" && path == "/control/slots/delete"
+            return _hub_proxy_json(service, http, "POST", "/api/model/slots/delete",
+                                   "/control/slots/delete", body)
         elseif method == "POST" && (path == "/control/slots/clear" || path == "/control/cache/clear")
             return _hub_proxy_json(service, http, "POST", "/api/model/cache/clear",
                                    path, body)
