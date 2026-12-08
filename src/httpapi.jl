@@ -521,7 +521,7 @@ function handle_node_http(service::NodeService, http)
             catch err
                 return _send_json(http, 400, (error = sprint(showerror, err),))
             end
-            return _send_json(http, resp.status,
+            return _send_json(http, Int(resp.status),
                               JSON.parse(String(resp.body); dicttype = Dict{String,Any}))
         elseif method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")
             return _handle_openai_chat(service, http, body)

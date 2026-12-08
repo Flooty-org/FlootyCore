@@ -8,7 +8,7 @@
 #
 # Requires lfm3-1.7b-gguf:q4_k_m to be installed in FlootyHub.
 using HTTP
-using JSON3
+using JSON
 using Sockets
 using FlootyHub
 
@@ -80,7 +80,7 @@ end
 function read_result(name::String)
     path = joinpath(dir, name)
     isfile(path) || return nothing
-    return JSON3.read(read(path, String))
+    return JSON.parse(read(path, String); dicttype = Dict{String,Any})
 end
 
 let
@@ -101,7 +101,7 @@ try
 
     status = nothing
     try
-        status = JSON3.read(HTTP.get("http://127.0.0.1:$b_port/control/status";
+        status = JSON.parse(HTTP.get("http://127.0.0.1:$b_port/control/status";
                                      readtimeout=10).body)
         peers = get(status, :peers, Any[])
         check("B's status reports one peer with models",
@@ -112,7 +112,7 @@ try
     end
 
     models = try
-        JSON3.read(HTTP.get("http://127.0.0.1:$b_port/control/models";
+        JSON.parse(HTTP.get("http://127.0.0.1:$b_port/control/models";
                             readtimeout=10).body)["models"]
     catch e
         check("B lists peer models", false, e)
@@ -124,7 +124,7 @@ try
 
     if !isempty(matches)
         model = matches[1]
-        body = JSON3.write(Dict(
+        body = JSON.json(Dict(
             "model" => model,
             "stream" => false,
             "messages" => [Dict("role" => "user",
@@ -142,7 +142,7 @@ try
 
         if response !== nothing
             content = try
-                String(JSON3.read(response.body)[:message][:content])
+                String(JSON.parse(response.body; dicttype = Dict{String,Any})[:message][:content])
             catch e
                 e
             end

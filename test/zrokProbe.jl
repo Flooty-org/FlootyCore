@@ -9,7 +9,7 @@
 #
 # Override the binary with FLOOTY_ZROK_BIN if zrok/zrok2 is not on PATH.
 using HTTP
-using JSON3
+using JSON
 using Sockets
 
 const ROOT = normpath(joinpath(@__DIR__, ".."))
@@ -75,21 +75,21 @@ try
     check("core starts", wait_http(base * "/health"; timeout=60))
     response = HTTP.post(base * "/control/share", ["Content-Type" => "application/json"],
                          "{}"; readtimeout=40)
-    body = JSON3.read(response.body)
+    body = JSON.parse(response.body; dicttype = Dict{String,Any})
     url = String(get(body, :url, ""))
     shared = !isempty(url)
     check("creates a public share", response.status == 200 && startswith(url, "https://"), url)
     check("share is reachable", shared && wait_http(url * "/health"), url)
     check("share serves model tags", shared && HTTP.get(url * "/api/tags"; readtimeout=15).status == 200)
 
-    status = JSON3.read(HTTP.get(base * "/control/status"; readtimeout=10).body)
+    status = JSON.parse(HTTP.get(base * "/control/status"; readtimeout=10).body)
     check("status reports the share", String(get(status, :share_url, "")) == url)
 
     unshare = HTTP.post(base * "/control/unshare", ["Content-Type" => "application/json"],
                         "{}"; readtimeout=20)
     shared = false
-    check("unshares", unshare.status == 200 && JSON3.read(unshare.body)[:ok] === true)
-    status = JSON3.read(HTTP.get(base * "/control/status"; readtimeout=10).body)
+    check("unshares", unshare.status == 200 && JSON.parse(unshare.body)[:ok] === true)
+    status = JSON.parse(HTTP.get(base * "/control/status"; readtimeout=10).body)
     check("status clears the share", isempty(String(get(status, :share_url, ""))))
 
     sleep(2)

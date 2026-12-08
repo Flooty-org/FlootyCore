@@ -5,7 +5,7 @@
 #
 # Run: julia --startup-file=no --project=. test/pexAuthProbe.jl
 using Sockets
-using JSON3
+using JSON
 
 const CHILD = joinpath(@__DIR__, "pexChild.jl")
 const ROOT = normpath(joinpath(@__DIR__, ".."))
@@ -47,7 +47,7 @@ function wait_file(name::String; timeout::Float64=60.0)
     return false
 end
 
-read_result(name) = JSON3.read(read(joinpath(dir, name), String))
+read_result(name) = JSON.parse(read(joinpath(dir, name), String); dicttype = Dict{String,Any})
 
 try
     launch("a", SECRET)

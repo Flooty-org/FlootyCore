@@ -13,7 +13,7 @@ FlootySessions = "963c42d5-230d-4615-aa6e-0698ef3b700d"
 FlootyStreams = "6174e9c5-3b68-4377-bc3a-426e3f12d78b"
 FlootyWebSockets = "8d9f2a1c-7e3b-4c5d-a6b7-8c9d0e1f2a3b"
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
-JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 NamedPorts = "e0f0ccce-b71f-4aa2-813c-7b03f6beb6e8"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
@@ -33,8 +33,14 @@ NamedPorts = {path = "../NamedPorts"}
 Dates = "1.11.0"
 FlootyHub = "0.1"
 HTTP = "1.10.0"
-JSON3 = "1.14.3"
+JSON = "1"
 Logging = "1.11.0"
 UUIDs = "1.11.0"
 
 [apps.flooty-server]
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]

@@ -3,7 +3,7 @@
 using FlootyCore
 using FlootyWebSockets
 using FlootyStreams
-using JSON3
+using JSON
 
 role = ARGS[1]
 port = parse(Int, ARGS[2])
@@ -28,14 +28,14 @@ svc, srv = start_node_server!(cfg)
 try
     write(joinpath(dir, role * "_ready"), "1")
     if role in ("a", "b")
-        tickets = JSON3.read(FlootyStreams.FlootyCompute.getMultiaddresses(),
+        tickets = JSON.parse(FlootyStreams.FlootyCompute.getMultiaddresses(),
                              Vector{String})
-        write(joinpath(dir, role * "_ticket.json"), JSON3.write(tickets))
+        write(joinpath(dir, role * "_ticket.json"), JSON.json(tickets))
     end
     role == "b" && write(joinpath(dir, "b_id"), svc.compute.nodeId)
 
     if role in ("b", "c", "d")
-        ticket = JSON3.read(read(joinpath(dir, "a_ticket.json"), String),
+        ticket = JSON.parse(read(joinpath(dir, "a_ticket.json"), String),
                             Vector{String})[1]
         joined = join_network!(svc, ticket)
 
@@ -63,7 +63,7 @@ try
             "models_visible" => any(p -> !isempty(p.models), peers),
             "ok" => any(p -> !isempty(p.models), peers),
         )
-        write(joinpath(dir, role * "_result.json"), JSON3.write(result))
+        write(joinpath(dir, role * "_result.json"), JSON.json(result))
     end
 
     if role in ("a", "b")

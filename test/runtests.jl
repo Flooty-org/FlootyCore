@@ -1,21 +1,32 @@
 using Test
-using JSON3
+using Dates
+using JSON
 using FlootyCore
 using FlootyStreams
+using FlootyWebSockets
 
 @testset "httpapi message parsing" begin
-    raw = JSON3.read("""{"role":"user","content":null,"tool_calls":null}""")
+    raw = JSON.parse("""{"role":"user","content":null,"tool_calls":null}""")
     msg = FlootyCore._parse_message(raw)
     @test msg.role == "user"
     @test msg.content == ""
     @test msg.tool_calls === nothing
 
-    raw = JSON3.read("""{"role":"assistant","content":"hi"}""")
+    raw = JSON.parse("""{"role":"assistant","content":"hi"}""")
     msg = FlootyCore._parse_message(raw)
     @test msg.content == "hi"
     @test msg.tool_calls === nothing
 
-    raw = JSON3.read("""
+    raw = JSON.parse("""
+    {"role":"user","content":[
+        {"type":"text","text":"hello"},
+        {"type":"text","text":" world"}
+    ]}
+    """)
+    msg = FlootyCore._parse_message(raw)
+    @test msg.content == "hello world"
+
+    raw = JSON.parse("""
     {"role":"assistant","content":"",
      "tool_calls":[{"id":"call_1","function":{"name":"lookup","arguments":"{\\"q\\":1}"}}]}
     """)
@@ -31,6 +42,15 @@ end
     @test FlootyCore._zrok_share_url("https://abc.shares.zrok.io") ==
           "https://abc.shares.zrok.io"
     @test FlootyCore._zrok_share_url("not a share") == ""
+end
+
+@testset "client disconnect classification" begin
+    @test FlootyCore._client_disconnected(
+        Base.IOError("stream is closed or unusable", 0))
+    @test FlootyCore._client_disconnected(Base.IOError("broken pipe", 0))
+    @test FlootyCore._client_disconnected(
+        Base.IOError("connection reset by peer", 0))
+    @test !FlootyCore._client_disconnected(ErrorException("boom"))
 end
 
 @testset "chat error detection" begin
@@ -92,4 +112,14 @@ end
           (:remote, "p2p:peer/model-a")
     @test FlootyStreams._router_target(router, "compute:model-a") ==
           (:remote, "compute:model-a")
+end
+
+@testset "protocol message shapes" begin
+    chunk = FlootyWebSockets.StreamChunkEvent("stream_chunk", "hi", "", "session-1", now())
+    @test chunk.session_id isa String
+    @test chunk.thinking == ""
+
+    saved = FlootyWebSockets.SaveSessionsResponse("save_complete", 1, now())
+    roundtrip = FlootyWebSockets.deserialize_message(FlootyWebSockets.serialize_json(saved))
+    @test roundtrip isa FlootyWebSockets.SaveSessionsResponse
 end
