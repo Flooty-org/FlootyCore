@@ -506,13 +506,23 @@ function handle_node_http(service::NodeService, http)
             questions = get(data, "questions", nothing)
             questions isa AbstractDict ||
                 return _send_json(http, 400, (error = "questions (object) is required",))
+            backend, target = FlootyStreams._router_target(_router(service), model)
+            if backend !== :local
+                return _send_json(http, 501,
+                    (error = "systemone over P2P is not wired yet",))
+            end
+            # Forward the RAW SystemOne request to the local Hub's endpoint
+            # (rewriting the model to the backend's bare name).
+            data["model"] = target
+            url = _hub_openai_base(service.config) * "/systemone"
             resp = try
-                FlootyStreams.systemone(_router(service), model,
-                                        get(data, "state", nothing), questions)
+                HTTP.post(url, ["Content-Type" => "application/json"],
+                          JSON.json(data); readtimeout = 180_000, retry = false)
             catch err
                 return _send_json(http, 400, (error = sprint(showerror, err),))
             end
-            return _send_json(http, 200, resp)
+            return _send_json(http, resp.status,
+                              JSON.parse(String(resp.body); dicttype = Dict{String,Any}))
         elseif method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")
             return _handle_openai_chat(service, http, body)
         elseif method == "GET" && path == "/control/status"
