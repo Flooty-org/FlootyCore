@@ -154,7 +154,7 @@ function _parse_message(raw)
     tool_calls = get(raw, "tool_calls", get(raw, "tool_calls", nothing))
     calls = tool_calls === nothing ? nothing :
             FlootyStreams.OllamaToolCall[_parse_tool_call(t) for t in tool_calls]
-    thinking = get(raw, "thinking", get(raw, "thinking", nothing))
+    thinking = get(raw, "reasoning_content", get(raw, "thinking", nothing))
     content = get(raw, "content", get(raw, "content", ""))
     role = get(raw, "role", get(raw, "role", "user"))
     return FlootyStreams.OllamaMessage(
@@ -233,15 +233,45 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
     delta = Dict{String,Any}("role" => msg.role)
     msg.content === nothing || (delta["content"] = msg.content)
     msg.thinking === nothing || (delta["reasoning_content"] = msg.thinking)
-    if msg.tool_calls !== nothing && !isempty(msg.tool_calls)
-        delta["tool_calls"] = [_openai_tool_call(c) for c in msg.tool_calls]
+    has_tools = msg.tool_calls !== nothing && !isempty(msg.tool_calls)
+    if has_tools
+        calls = Dict{String,Any}[]
+        for (i, c) in enumerate(msg.tool_calls)
+            item = _openai_tool_call(c)
+            item["index"] = i - 1
+            push!(calls, item)
+        end
+        delta["tool_calls"] = calls
     end
+    # OpenAI-stream clients (e.g. pi) require a terminal chunk carrying a
+    # finish_reason before [DONE]; a bare [DONE] is technically valid SSE but
+    # stricter clients reject it. The compute stream emits a final ChatResponse
+    # with done=true — surface that as the terminal chunk. A non-done chunk
+    # with tool calls also needs no finish_reason here (the terminal one does).
+    finish_reason = resp.done ? (has_tools ? "tool_calls" : "stop") : nothing
     payload = (
         id = id,
         object = "chat.completion.chunk",
         created = created,
         model = String(model),
-        choices = [(index = 0, delta = delta, finish_reason = nothing)],
+        choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
+    )
+    write(http, "data: " * JSON.json(payload) * "\n\n")
+    try
+        flush(http.stream)
+    catch
+    end
+    return finish_reason !== nothing
+end
+
+function _write_openai_finish(http, model::AbstractString, id::AbstractString,
+                              created::Int, reason::AbstractString = "stop")
+    payload = (
+        id = id,
+        object = "chat.completion.chunk",
+        created = created,
+        model = String(model),
+        choices = [(index = 0, delta = Dict{String,Any}(), finish_reason = String(reason))],
     )
     write(http, "data: " * JSON.json(payload) * "\n\n")
     try
@@ -260,12 +290,27 @@ function _stream_openai(http, chunks, model::AbstractString; first=nothing, stat
     HTTP.startwrite(http)
     id = "chatcmpl-" * string(uuid4())
     created = round(Int, time())
-    first === nothing || _write_openai_chunk(http, first, model, id, created)
-    rest = Iterators.rest(chunks, state)
-    for resp in rest
-        _write_openai_chunk(http, resp, model, id, created)
+    try
+        saw_finish = false
+        if first !== nothing
+            saw_finish |= _write_openai_chunk(http, first, model, id, created)
+        end
+        rest = Iterators.rest(chunks, state)
+        for resp in rest
+            saw_finish |= _write_openai_chunk(http, resp, model, id, created)
+        end
+        # Some upstream streams never set done=true; emit a terminal chunk so
+        # strict OpenAI clients do not fail with "Stream ended without finish_reason".
+        saw_finish || _write_openai_finish(http, model, id, created, "stop")
+        write(http, "data: [DONE]\n\n")
+    finally
+        if chunks isa Channel
+            try
+                close(chunks)
+            catch
+            end
+        end
     end
-    write(http, "data: [DONE]\n\n")
     return nothing
 end
 
@@ -363,7 +408,17 @@ function _handle_openai_chat(service::NodeService, http, body::AbstractString)
     options = Dict{String,Any}()
     temp = get(data, "temperature", nothing)
     temp === nothing || (options["temperature"] = temp)
-    max_tokens = get(data, "max_tokens", nothing)
+    max_tokens = get(data, "max_completion_tokens",
+                     get(data, "max_tokens", nothing))
+    if max_tokens isa Number && max_tokens <= 1
+        return _send_json(http, 400, (error = (
+            message = "max_completion_tokens=$(max_tokens) leaves no room for a " *
+                      "response; the conversation context is nearly full. " *
+                      "Start a new session or compact the conversation.",
+            type = "invalid_request_error",
+            code = "context_length_exceeded",
+        ),))
+    end
     max_tokens === nothing || (options["num_predict"] = max_tokens)
     tools = _parse_tools(get(data, "tools", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, stream,
@@ -528,6 +583,8 @@ function handle_node_http(service::NodeService, http)
             return _hub_proxy_json(service, http, "POST", "/api/model/settings", "/control/settings", body)
         elseif method == "POST" && path == "/control/settings/reset"
             return _hub_proxy_json(service, http, "POST", "/api/model/settings/reset", "/control/settings/reset", "{}")
+        elseif method == "POST" && path == "/control/unload"
+            return _hub_proxy_json(service, http, "POST", "/api/model/unload", "/control/unload", body)
         elseif method == "GET" && path == "/control/cache"
             return _hub_proxy_json(service, http, "GET", "/api/model/cache/stats", "/control/cache")
         elseif method == "GET" && path == "/control/slots"
