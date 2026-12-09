@@ -5,6 +5,27 @@ HTTP surface of the headless node. Flooty and other clients use this instead
 of starting providers or reaching FlootyHub/FlootyCompute directly.
 """
 
+"""
+    _client_gone(http) -> Bool
+
+Non-blocking check for a closed client socket. `isopen(http)` stays true after
+the peer sends FIN, so peek at the raw socket: recv()==0 means EOF.
+"""
+function _client_gone(http)
+    try
+        raw = HTTP.Connections.getrawstream(http.stream)
+        sock = HTTP.IOExtras.tcpsocket(raw)
+        sock === nothing && return false
+        buf = Vector{UInt8}(undef, 1)
+        # MSG_PEEK | MSG_DONTWAIT on Linux
+        n = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
+                  Base.fd(sock), buf, 1, 0x02 | 0x40)
+        return n == 0
+    catch
+        return false
+    end
+end
+
 function _client_disconnected(err)
     err isa Base.IOError || err isa Base.SystemError || return false
     message = sprint(showerror, err)
@@ -281,7 +302,8 @@ function _write_openai_finish(http, model::AbstractString, id::AbstractString,
     return nothing
 end
 
-function _stream_openai(http, chunks, model::AbstractString; first=nothing, state=nothing)
+function _stream_openai(http, chunks, model::AbstractString;
+                        first=nothing, state=nothing, cancel_src=nothing)
     HTTP.setstatus(http, 200)
     HTTP.setheader(http, "Content-Type" => "text/event-stream")
     HTTP.setheader(http, "Cache-Control" => "no-cache")
@@ -290,6 +312,19 @@ function _stream_openai(http, chunks, model::AbstractString; first=nothing, stat
     HTTP.startwrite(http)
     id = "chatcmpl-" * string(uuid4())
     created = round(Int, time())
+    # Julian cancellation: a lightweight task watches the client socket and
+    # cancels the scoped token, which unwinds every token-aware Channel/wait
+    # down to the model generation (and closes upstream streams in finally).
+    finished = Ref(false)
+    watcher = @async begin
+        while !finished[] && isopen(http) && !_client_gone(http)
+            sleep(0.05)
+        end
+        if !finished[] && cancel_src !== nothing
+            Base.cancel!(cancel_src)
+        end
+        return nothing
+    end
     try
         saw_finish = false
         if first !== nothing
@@ -309,6 +344,14 @@ function _stream_openai(http, chunks, model::AbstractString; first=nothing, stat
             write(http, "data: [DONE]\n\n")
         end
     finally
+        finished[] = true
+        if cancel_src !== nothing
+            Base.cancel!(cancel_src)
+        end
+        try
+            wait(watcher)
+        catch
+        end
         if chunks isa Channel
             try
                 close(chunks)
@@ -462,14 +505,18 @@ function _handle_openai_chat(service::NodeService, http, body::AbstractString)
     max_tokens === nothing || (options["num_predict"] = max_tokens)
     options = _with_client(options, data, http)
     tools = _parse_tools(get(data, "tools", nothing))
-    resp = FlootyStreams.chat(_router(service), messages, model, stream,
-                              nothing, isempty(options) ? nothing : options, tools)
+    cancel_src = Base.CancellationTokenSource()
+    resp = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(cancel_src)) do
+        FlootyStreams.chat(_router(service), messages, model, stream,
+                           nothing, isempty(options) ? nothing : options, tools)
+    end
     if stream && resp isa Channel
         next = iterate(resp)
         next === nothing && return _send_json(http, 502, (error = "empty response stream",))
         first, state = next
         _send_chat_error(http, first) && return nothing
-        return _stream_openai(http, resp, model; first=first, state=state)
+        return _stream_openai(http, resp, model; first=first, state=state,
+                              cancel_src)
     end
     _send_chat_error(http, resp) && return nothing
     return _send_json(http, 200, _openai_response(resp, model))
