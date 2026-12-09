@@ -297,12 +297,17 @@ function _stream_openai(http, chunks, model::AbstractString; first=nothing, stat
         end
         rest = Iterators.rest(chunks, state)
         for resp in rest
+            # Pi ESC / client abort closes the socket. Stop reading the model
+            # stream immediately so the upstream generation can be cancelled.
+            isopen(http) || break
             saw_finish |= _write_openai_chunk(http, resp, model, id, created)
         end
-        # Some upstream streams never set done=true; emit a terminal chunk so
-        # strict OpenAI clients do not fail with "Stream ended without finish_reason".
-        saw_finish || _write_openai_finish(http, model, id, created, "stop")
-        write(http, "data: [DONE]\n\n")
+        if isopen(http)
+            # Some upstream streams never set done=true; emit a terminal chunk so
+            # strict OpenAI clients do not fail with "Stream ended without finish_reason".
+            saw_finish || _write_openai_finish(http, model, id, created, "stop")
+            write(http, "data: [DONE]\n\n")
+        end
     finally
         if chunks isa Channel
             try
@@ -322,8 +327,18 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
     HTTP.startwrite(http)
     first === nothing || _write_ollama_chunk(http, first)
     rest = Iterators.rest(chunks, state)
-    for resp in rest
-        _write_ollama_chunk(http, resp)
+    try
+        for resp in rest
+            isopen(http) || break
+            _write_ollama_chunk(http, resp)
+        end
+    finally
+        if chunks isa Channel
+            try
+                close(chunks)
+            catch
+            end
+        end
     end
     return nothing
 end
