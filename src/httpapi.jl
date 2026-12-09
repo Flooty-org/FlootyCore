@@ -372,6 +372,7 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
     rest = Iterators.rest(chunks, state)
     try
         for resp in rest
+            Base.@cancel_check
             isopen(http) || break
             _write_ollama_chunk(http, resp)
         end
