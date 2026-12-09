@@ -192,7 +192,17 @@ function ensure_hub!(service::NodeService)
     cmd = _hub_command(binary, config)
     # The flootyhub shim may pin a Julia path from an older Juliaup install.
     # Point it at this process's Julia so a Julia upgrade does not break the Hub.
-    cmd = setenv(cmd, "JULIA_APPS_JULIA_CMD" => joinpath(Sys.BINDIR, "julia"))
+    # setenv(cmd, pair...) replaces the child environment; forward the knobs
+    # that control model hosting so slot/deadline settings reach the Hub.
+    env = Pair{String,String}["JULIA_APPS_JULIA_CMD" => joinpath(Sys.BINDIR, "julia")]
+    for key in ("FLOOTY_SLOT_MODE", "FLOOTY_SLOT_SEQUENCES",
+                "FLOOTY_HUB_MAX_CTX", "FLOOTY_MAX_GENERATION_SECONDS",
+                "FLOOTY_MAX_PREFILL_SECONDS", "FLOOTY_DUMP_PROMPT",
+                "FLOOTYHUB_HOME", "FLOOTYHUB_PORT", "FLOOTYHUB_HOST")
+        value = get(ENV, key, "")
+        isempty(value) || push!(env, key => value)
+    end
+    cmd = setenv(cmd, env)
     service.hub_process = run(pipeline(cmd, stdout=log, stderr=log); wait=false)
     service.hub_log = log
     service.hub_owned = true
