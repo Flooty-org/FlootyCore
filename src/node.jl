@@ -196,7 +196,6 @@ function ensure_hub!(service::NodeService)
     # that control model hosting so slot/deadline settings reach the Hub.
     env = Pair{String,String}[
         "JULIA_APPS_JULIA_CMD" => joinpath(Sys.BINDIR, "julia"),
-        "JULIA_NUM_THREADS" => get(ENV, "JULIA_NUM_THREADS", "4"),
     ]
     for key in ("FLOOTY_SLOT_MODE", "FLOOTY_SLOT_SEQUENCES",
                 "FLOOTY_HUB_MAX_CTX", "FLOOTY_MAX_GENERATION_SECONDS",
