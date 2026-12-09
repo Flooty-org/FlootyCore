@@ -546,12 +546,16 @@ end
 
 function _openai_models(service::NodeService)
     data = [
-        (
-            id = m.name,
-            object = "model",
-            created = 0,
-            owned_by = m.backend === :local ? "flootyhub" : "flootycompute",
-        ) for m in node_models(service)
+        let entry = m.backend === :local ? FlootyHub.model_entry(m.model) : nothing
+            (
+                id = m.name,
+                object = "model",
+                created = 0,
+                owned_by = m.backend === :local ? "flootyhub" : "flootycompute",
+                meta = entry === nothing ? nothing :
+                       (n_ctx = FlootyHub.model_context_window(entry),),
+            )
+        end for m in node_models(service)
     ]
     return (object = "list", data = data)
 end
@@ -691,6 +695,23 @@ function handle_node_http(service::NodeService, http)
                                  "error" => sprint(showerror, err))
             end
             return _send_json(http, 200, report)
+        elseif method == "GET" && path == "/props"
+            target = String(req.target)
+            query = occursin('?', target) ? split(target, '?'; limit = 2)[2] : ""
+            model = ""
+            for part in split(query, '&'; keepempty = false)
+                kv = split(part, '='; limit = 2)
+                if length(kv) == 2 && kv[1] == "model"
+                    model = String(kv[2])
+                end
+            end
+            entry = isempty(model) ? nothing : FlootyHub.model_entry(model)
+            n_ctx = entry === nothing ? 0 : FlootyHub.model_context_window(entry)
+            return _send_json(http, 200, (
+                default_generation_settings = (n_ctx = n_ctx,),
+                chat_template = "",
+                build_info = "flootyhub",
+            ))
         elseif method == "GET" && path == "/control/props"
             override = strip(get(ENV, "FLOOTY_CONTROL_URL", ""))
             base = isempty(override) ? _hub_root(service.config) : rstrip(override, '/')
