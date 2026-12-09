@@ -705,7 +705,8 @@ function handle_node_http(service::NodeService, http)
                     model = String(kv[2])
                 end
             end
-            entry = isempty(model) ? nothing : FlootyHub.model_entry(model)
+            bare = replace(model, r"^hub:" => "")
+            entry = isempty(bare) ? nothing : FlootyHub.model_entry(bare)
             n_ctx = entry === nothing ? 0 : FlootyHub.model_context_window(entry)
             return _send_json(http, 200, (
                 default_generation_settings = (n_ctx = n_ctx,),
