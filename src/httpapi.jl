@@ -356,13 +356,38 @@ function _send_chat_error(http, resp)
     return true
 end
 
+"""
+    _client_id(http, data) -> Union{String,Nothing}
+
+Identify the caller so the model host can give it a stable slot. Clients may
+send `X-Flooty-Client-Id`; OpenAI's standard `user` field is the fallback.
+"""
+function _client_id(http, data)
+    header = try
+        HTTP.header(http.message, "X-Flooty-Client-Id", "")
+    catch
+        ""
+    end
+    id = isempty(header) ? get(data, "user", "") : header
+    id === nothing && return nothing
+    id isa AbstractString || (id = string(id))
+    return isempty(id) ? nothing : String(id)
+end
+
+function _with_client(options, data, http)
+    id = _client_id(http, data)
+    opts = copy(options)
+    id === nothing || (opts["flooty_client_id"] = id)
+    return opts
+end
+
 function _handle_ollama_chat(service::NodeService, http, body::AbstractString)
     data = JSON.parse(body; dicttype = Dict{String,Any})
     model = String(get(data, "model", ""))
     messages = _parse_messages(get(data, "messages", nothing))
     stream = Bool(get(data, "stream", false))
     format = _ordered(get(data, "format", nothing))
-    options = _json_dict(get(data, "options", nothing))
+    options = _with_client(_json_dict(get(data, "options", nothing)), data, http)
     tools = _parse_tools(get(data, "tools", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, stream,
                               format, isempty(options) ? nothing : options, tools)
@@ -385,7 +410,7 @@ function _handle_ollama_generate(service::NodeService, http, body::AbstractStrin
     messages = FlootyStreams.OllamaMessage[]
     system === nothing || push!(messages, FlootyStreams.OllamaMessage(role="system", content=String(system)))
     push!(messages, FlootyStreams.OllamaMessage(role="user", content=prompt))
-    options = _json_dict(get(data, "options", nothing))
+    options = _with_client(_json_dict(get(data, "options", nothing)), data, http)
     resp = FlootyStreams.chat(_router(service), messages, model, false,
                               _ordered(get(data, "format", nothing)),
                               isempty(options) ? nothing : options, nothing)
@@ -420,6 +445,7 @@ function _handle_openai_chat(service::NodeService, http, body::AbstractString)
         ),))
     end
     max_tokens === nothing || (options["num_predict"] = max_tokens)
+    options = _with_client(options, data, http)
     tools = _parse_tools(get(data, "tools", nothing))
     resp = FlootyStreams.chat(_router(service), messages, model, stream,
                               nothing, isempty(options) ? nothing : options, tools)
@@ -525,7 +551,7 @@ function handle_node_http(service::NodeService, http)
     if method == "OPTIONS"
         HTTP.setstatus(http, 204)
         HTTP.setheader(http, "Access-Control-Allow-Origin" => "*")
-        HTTP.setheader(http, "Access-Control-Allow-Headers" => "Content-Type, Authorization")
+        HTTP.setheader(http, "Access-Control-Allow-Headers" => "Content-Type, Authorization, X-Flooty-Client-Id")
         HTTP.setheader(http, "Access-Control-Allow-Methods" => "GET, POST, OPTIONS")
         HTTP.startwrite(http)
         return nothing
