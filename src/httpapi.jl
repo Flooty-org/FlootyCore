@@ -238,7 +238,8 @@ function _openai_response(resp::FlootyStreams.ChatResponse, model::AbstractStrin
         choices = [(
             index = 0,
             message = message,
-            finish_reason = tool_calls === nothing ? "stop" : "tool_calls",
+            finish_reason = tool_calls === nothing ?
+                            something(resp.finish_reason, "stop") : "tool_calls",
         )],
         usage = (
             prompt_tokens = something(resp.prompt_eval_count, 0),
@@ -269,7 +270,8 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
     # stricter clients reject it. The compute stream emits a final ChatResponse
     # with done=true — surface that as the terminal chunk. A non-done chunk
     # with tool calls also needs no finish_reason here (the terminal one does).
-    finish_reason = resp.done ? (has_tools ? "tool_calls" : "stop") : nothing
+    finish_reason = resp.done ?
+                    (has_tools ? "tool_calls" : something(resp.finish_reason, "stop")) : nothing
     payload = (
         id = id,
         object = "chat.completion.chunk",
