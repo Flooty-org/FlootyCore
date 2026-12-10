@@ -198,7 +198,6 @@ function ensure_hub!(service::NodeService)
         "JULIA_APPS_JULIA_CMD" => joinpath(Sys.BINDIR, "julia"),
     ]
     for key in ("FLOOTY_SLOT_MODE", "FLOOTY_SLOT_SEQUENCES",
-                "FLOOTY_HUB_MAX_CTX", "OLLAMA_CONTEXT_LENGTH",
                 "FLOOTY_MAX_GENERATION_SECONDS",
                 "FLOOTY_MAX_PREFILL_SECONDS", "FLOOTY_DUMP_PROMPT",
                 "FLOOTYHUB_HOME", "FLOOTYHUB_PORT", "FLOOTYHUB_HOST")
