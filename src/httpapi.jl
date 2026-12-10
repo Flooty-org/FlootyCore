@@ -494,6 +494,8 @@ function _handle_openai_chat(service::NodeService, http, body::AbstractString)
     options = Dict{String,Any}()
     temp = get(data, "temperature", nothing)
     temp === nothing || (options["temperature"] = temp)
+    effort = get(data, "reasoning_effort", nothing)
+    effort === nothing || (options["reasoning_effort"] = effort)
     max_tokens = get(data, "max_completion_tokens",
                      get(data, "max_tokens", nothing))
     if max_tokens isa Number && max_tokens <= 1
@@ -556,7 +558,9 @@ function _openai_models(service::NodeService)
                 owned_by = m.backend === :local ? "flootyhub" : "flootycompute",
                 meta = entry === nothing ? nothing :
                        (n_ctx = FlootyHub.model_context_window(entry),
-                        max_tokens = FlootyHub.model_max_tokens(entry)),
+                        max_tokens = FlootyHub.model_max_tokens(entry),
+                        reasoning = lowercase(String(get(FlootyHub.model_defaults(entry),
+                                                         "reasoning_effort", "off"))) != "off"),
             )
         end for m in node_models(service)
     ]
