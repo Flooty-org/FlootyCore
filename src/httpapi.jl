@@ -553,7 +553,8 @@ function _openai_models(service::NodeService)
                 created = 0,
                 owned_by = m.backend === :local ? "flootyhub" : "flootycompute",
                 meta = entry === nothing ? nothing :
-                       (n_ctx = FlootyHub.model_context_window(entry),),
+                       (n_ctx = FlootyHub.model_context_window(entry),
+                        max_tokens = FlootyHub.model_max_tokens(entry)),
             )
         end for m in node_models(service)
     ]
@@ -709,7 +710,8 @@ function handle_node_http(service::NodeService, http)
             entry = isempty(bare) ? nothing : FlootyHub.model_entry(bare)
             n_ctx = entry === nothing ? 0 : FlootyHub.model_context_window(entry)
             return _send_json(http, 200, (
-                default_generation_settings = (n_ctx = n_ctx,),
+                default_generation_settings = (n_ctx = n_ctx,
+                    max_tokens = entry === nothing ? 0 : FlootyHub.model_max_tokens(entry)),
                 chat_template = "",
                 build_info = "flootyhub",
             ))
