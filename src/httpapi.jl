@@ -406,7 +406,7 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
             _write_ollama_chunk(http, resp)
         end
     catch err
-        _is_cancellation(err) || rethrow()
+        (_is_cancellation(err) || _client_disconnected(err)) || rethrow()
     finally
         if chunks isa Channel
             try
