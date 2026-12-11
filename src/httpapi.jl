@@ -304,6 +304,13 @@ function _write_openai_finish(http, model::AbstractString, id::AbstractString,
     return nothing
 end
 
+"True when `err` is (or wraps) a Julia cancellation request."
+function _is_cancellation(err)
+    err isa Base.CancellationRequest && return true
+    err isa TaskFailedException || return false
+    return occursin("CancellationRequest", sprint(showerror, err))
+end
+
 function _stream_openai(http, chunks, model::AbstractString;
                         first=nothing, state=nothing, cancel_src=nothing)
     HTTP.setstatus(http, 200)
@@ -333,11 +340,17 @@ function _stream_openai(http, chunks, model::AbstractString;
             saw_finish |= _write_openai_chunk(http, first, model, id, created)
         end
         rest = Iterators.rest(chunks, state)
-        for resp in rest
-            # Pi ESC / client abort closes the socket. Stop reading the model
-            # stream immediately so the upstream generation can be cancelled.
-            isopen(http) || break
-            saw_finish |= _write_openai_chunk(http, resp, model, id, created)
+        try
+            for resp in rest
+                # Pi ESC / client abort closes the socket. Stop reading the model
+                # stream immediately so the upstream generation can be cancelled.
+                isopen(http) || break
+                saw_finish |= _write_openai_chunk(http, resp, model, id, created)
+            end
+        catch err
+            # Client cancellation unwinds the bridge as CancellationRequest;
+            # that is a normal disconnect, not a request failure.
+            _is_cancellation(err) || rethrow()
         end
         if isopen(http)
             # Some upstream streams never set done=true; emit a terminal chunk so
@@ -346,10 +359,11 @@ function _stream_openai(http, chunks, model::AbstractString;
             write(http, "data: [DONE]\n\n")
         end
     finally
+        # Do NOT cancel here: after a normal completion the token must stay
+        # alive, otherwise HTTP pooled-connection monitor tasks inheriting it
+        # die with unhandled CancellationRequest errors. The watcher cancels
+        # only when it actually observes the client socket disappear.
         finished[] = true
-        if cancel_src !== nothing
-            Base.cancel!(cancel_src)
-        end
         try
             wait(watcher)
         catch
@@ -378,6 +392,8 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
             isopen(http) || break
             _write_ollama_chunk(http, resp)
         end
+    catch err
+        _is_cancellation(err) || rethrow()
     finally
         if chunks isa Channel
             try
