@@ -16,16 +16,25 @@ function _client_gone(http)
         raw = HTTP.Connections.getrawstream(http.stream)
         sock = HTTP.IOExtras.tcpsocket(raw)
         sock === nothing && return false
-        buf = Vector{UInt8}(undef, 1)
-        # MSG_PEEK | MSG_DONTWAIT on Linux
-        n = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
-                  Base.fd(sock), buf, 1, 0x02 | 0x40)
-        n == 0 && return true
-        if n < 0
-            # Abortive close surfaces as ECONNRESET (-1), clean FIN as 0.
-            # Only EAGAIN/EINTR mean "still connected, no data".
-            err = Base.Libc.errno()
-            return !(err in (11, 4))
+        # struct pollfd { int fd; short events; short revents; }
+        pfd = Vector{UInt8}(undef, 8)
+        GC.@preserve pfd unsafe_store!(Ptr{Int32}(pointer(pfd)), Int32(Base.fd(sock)), 1)
+        unsafe_store!(Ptr{Int16}(pointer(pfd) + 4), Int16(0x1), 1)  # POLLIN
+        unsafe_store!(Ptr{Int16}(pointer(pfd) + 6), Int16(0), 1)
+        n = GC.@preserve pfd ccall(:poll, Cint, (Ptr{Cvoid}, Culong, Cint), pfd, 1, 0)
+        n <= 0 && return false
+        revents = unsafe_load(Ptr{Int16}(pointer(pfd) + 6))
+        (revents & 0x10) != 0 && return true   # POLLHUP
+        (revents & 0x08) != 0 && return true   # POLLERR
+        if (revents & 0x01) != 0                # POLLIN: readable -> EOF?
+            buf = Vector{UInt8}(undef, 1)
+            m = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
+                      Base.fd(sock), buf, 1, 0x02 | 0x40)
+            m == 0 && return true
+            if m < 0
+                err = Base.Libc.errno()
+                return !(err in (11, 4))
+            end
         end
         return false
     catch
@@ -351,7 +360,7 @@ function _stream_openai(http, chunks, model::AbstractString;
             for resp in rest
                 # Pi ESC / client abort closes the socket. Stop reading the model
                 # stream immediately so the upstream generation can be cancelled.
-                isopen(http) || break
+                (isopen(http) && !_client_gone(http)) || break
                 saw_finish |= _write_openai_chunk(http, resp, model, id, created)
             end
         catch err
@@ -396,7 +405,7 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
     try
         for resp in rest
             Base.@cancel_check
-            isopen(http) || break
+            (isopen(http) && !_client_gone(http)) || break
             _write_ollama_chunk(http, resp)
         end
     catch err
