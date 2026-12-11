@@ -20,7 +20,14 @@ function _client_gone(http)
         # MSG_PEEK | MSG_DONTWAIT on Linux
         n = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
                   Base.fd(sock), buf, 1, 0x02 | 0x40)
-        return n == 0
+        n == 0 && return true
+        if n < 0
+            # Abortive close surfaces as ECONNRESET (-1), clean FIN as 0.
+            # Only EAGAIN/EINTR mean "still connected, no data".
+            err = Base.Libc.errno()
+            return !(err in (11, 4))
+        end
+        return false
     catch
         return false
     end
