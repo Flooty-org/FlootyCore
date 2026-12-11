@@ -355,8 +355,6 @@ function _stream_openai(http, chunks, model::AbstractString;
         rest = Iterators.rest(chunks, state)
         try
             for resp in rest
-                # Pi ESC / client abort closes the socket. Stop reading the model
-                # stream immediately so the upstream generation can be cancelled.
                 (isopen(http) && !_client_gone(http)) || break
                 saw_finish |= _write_openai_chunk(http, resp, model, id, created)
             end
