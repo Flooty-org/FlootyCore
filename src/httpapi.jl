@@ -347,8 +347,8 @@ function _stream_openai(http, chunks, model::AbstractString;
         end
         return nothing
     end
+    saw_finish = false
     try
-        saw_finish = false
         if first !== nothing
             saw_finish |= _write_openai_chunk(http, first, model, id, created)
         end
@@ -375,7 +375,7 @@ function _stream_openai(http, chunks, model::AbstractString;
         # closes the Hub stream. On normal completion the token stays alive,
         # otherwise HTTP pooled-connection monitor tasks inheriting it die
         # with unhandled CancellationRequest errors.
-        if cancel_src !== nothing && _client_gone(http)
+        if cancel_src !== nothing && (!saw_finish || _client_gone(http))
             Base.cancel!(cancel_src)
         end
         finished[] = true
