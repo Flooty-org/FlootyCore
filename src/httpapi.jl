@@ -296,10 +296,7 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
         choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
     )
     write(http, "data: " * JSON.json(payload) * "\n\n")
-    try
-        flush(http.stream)
-    catch
-    end
+    flush(http.stream)   # errors propagate: dead peer = disconnect signal
     return finish_reason !== nothing
 end
 
@@ -366,7 +363,7 @@ function _stream_openai(http, chunks, model::AbstractString;
         catch err
             # Client cancellation unwinds the bridge as CancellationRequest;
             # that is a normal disconnect, not a request failure.
-            _is_cancellation(err) || rethrow()
+            (_is_cancellation(err) || _client_disconnected(err)) || rethrow()
         end
         if isopen(http)
             # Some upstream streams never set done=true; emit a terminal chunk so
@@ -423,10 +420,7 @@ end
 
 function _write_ollama_chunk(http, resp)
     write(http, JSON.json(resp) * "\n")
-    try
-        flush(http.stream)
-    catch
-    end
+    flush(http.stream)
     return nothing
 end
 
