@@ -18,7 +18,7 @@ function _client_gone(http)
         sock === nothing && return false
         # struct pollfd { int fd; short events; short revents; }
         pfd = Vector{UInt8}(undef, 8)
-        GC.@preserve pfd unsafe_store!(Ptr{Int32}(pointer(pfd)), Int32(Base.fd(sock)), 1)
+        GC.@preserve pfd unsafe_store!(Ptr{RawFD}(pointer(pfd)), Base.fd(sock), 1)
         unsafe_store!(Ptr{Int16}(pointer(pfd) + 4), Int16(0x1), 1)  # POLLIN
         unsafe_store!(Ptr{Int16}(pointer(pfd) + 6), Int16(0), 1)
         n = GC.@preserve pfd ccall(:poll, Cint, (Ptr{Cvoid}, Culong, Cint), pfd, 1, 0)
@@ -370,10 +370,14 @@ function _stream_openai(http, chunks, model::AbstractString;
             write(http, "data: [DONE]\n\n")
         end
     finally
-        # Do NOT cancel here: after a normal completion the token must stay
-        # alive, otherwise HTTP pooled-connection monitor tasks inheriting it
-        # die with unhandled CancellationRequest errors. The watcher cancels
-        # only when it actually observes the client socket disappear.
+        # Cancel only when the peer is actually gone (write failure / socket
+        # closed), so the blocked HTTP readline in FlootyStreams unwinds and
+        # closes the Hub stream. On normal completion the token stays alive,
+        # otherwise HTTP pooled-connection monitor tasks inheriting it die
+        # with unhandled CancellationRequest errors.
+        if cancel_src !== nothing && _client_gone(http)
+            Base.cancel!(cancel_src)
+        end
         finished[] = true
         try
             wait(watcher)
