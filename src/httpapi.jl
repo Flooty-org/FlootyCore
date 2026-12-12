@@ -16,27 +16,11 @@ function _client_gone(http)
         raw = HTTP.Connections.getrawstream(http.stream)
         sock = HTTP.IOExtras.tcpsocket(raw)
         sock === nothing && return false
-        # struct pollfd { int fd; short events; short revents; }
-        pfd = Vector{UInt8}(undef, 8)
-        GC.@preserve pfd unsafe_store!(Ptr{RawFD}(pointer(pfd)), Base.fd(sock), 1)
-        unsafe_store!(Ptr{Int16}(pointer(pfd) + 4), Int16(0x1), 1)  # POLLIN
-        unsafe_store!(Ptr{Int16}(pointer(pfd) + 6), Int16(0), 1)
-        n = GC.@preserve pfd ccall(:poll, Cint, (Ptr{Cvoid}, Culong, Cint), pfd, 1, 0)
-        n <= 0 && return false
-        revents = unsafe_load(Ptr{Int16}(pointer(pfd) + 6))
-        (revents & 0x10) != 0 && return true   # POLLHUP
-        (revents & 0x08) != 0 && return true   # POLLERR
-        if (revents & 0x01) != 0                # POLLIN: readable -> EOF?
-            buf = Vector{UInt8}(undef, 1)
-            m = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
-                      Base.fd(sock), buf, 1, 0x02 | 0x40)
-            m == 0 && return true
-            if m < 0
-                err = Base.Libc.errno()
-                return !(err in (11, 4))
-            end
-        end
-        return false
+        buf = Vector{UInt8}(undef, 1)
+        # MSG_PEEK | MSG_DONTWAIT on Linux
+        n = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
+                  Base.fd(sock), buf, 1, 0x02 | 0x40)
+        return n == 0
     catch
         return false
     end
@@ -254,8 +238,7 @@ function _openai_response(resp::FlootyStreams.ChatResponse, model::AbstractStrin
         choices = [(
             index = 0,
             message = message,
-            finish_reason = tool_calls === nothing ?
-                            something(resp.finish_reason, "stop") : "tool_calls",
+            finish_reason = tool_calls === nothing ? "stop" : "tool_calls",
         )],
         usage = (
             prompt_tokens = something(resp.prompt_eval_count, 0),
@@ -286,8 +269,7 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
     # stricter clients reject it. The compute stream emits a final ChatResponse
     # with done=true — surface that as the terminal chunk. A non-done chunk
     # with tool calls also needs no finish_reason here (the terminal one does).
-    finish_reason = resp.done ?
-                    (has_tools ? "tool_calls" : something(resp.finish_reason, "stop")) : nothing
+    finish_reason = resp.done ? (has_tools ? "tool_calls" : "stop") : nothing
     payload = (
         id = id,
         object = "chat.completion.chunk",
@@ -296,7 +278,10 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
         choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
     )
     write(http, "data: " * JSON.json(payload) * "\n\n")
-    flush(http.stream)   # errors propagate: dead peer = disconnect signal
+    try
+        flush(http.stream)
+    catch
+    end
     return finish_reason !== nothing
 end
 
@@ -315,13 +300,6 @@ function _write_openai_finish(http, model::AbstractString, id::AbstractString,
     catch
     end
     return nothing
-end
-
-"True when `err` is (or wraps) a Julia cancellation request."
-function _is_cancellation(err)
-    err isa Base.CancellationRequest && return true
-    err isa TaskFailedException || return false
-    return occursin("CancellationRequest", sprint(showerror, err))
 end
 
 function _stream_openai(http, chunks, model::AbstractString;
@@ -353,15 +331,11 @@ function _stream_openai(http, chunks, model::AbstractString;
             saw_finish |= _write_openai_chunk(http, first, model, id, created)
         end
         rest = Iterators.rest(chunks, state)
-        try
-            for resp in rest
-                (isopen(http) && !_client_gone(http)) || break
-                saw_finish |= _write_openai_chunk(http, resp, model, id, created)
-            end
-        catch err
-            # Client cancellation unwinds the bridge as CancellationRequest;
-            # that is a normal disconnect, not a request failure.
-            (_is_cancellation(err) || _client_disconnected(err)) || rethrow()
+        for resp in rest
+            # Pi ESC / client abort closes the socket. Stop reading the model
+            # stream immediately so the upstream generation can be cancelled.
+            isopen(http) || break
+            saw_finish |= _write_openai_chunk(http, resp, model, id, created)
         end
         if isopen(http)
             # Some upstream streams never set done=true; emit a terminal chunk so
@@ -370,15 +344,10 @@ function _stream_openai(http, chunks, model::AbstractString;
             write(http, "data: [DONE]\n\n")
         end
     finally
-        # Cancel only when the peer is actually gone (write failure / socket
-        # closed), so the blocked HTTP readline in FlootyStreams unwinds and
-        # closes the Hub stream. On normal completion the token stays alive,
-        # otherwise HTTP pooled-connection monitor tasks inheriting it die
-        # with unhandled CancellationRequest errors.
-        if cancel_src !== nothing && _client_gone(http)
+        finished[] = true
+        if cancel_src !== nothing
             Base.cancel!(cancel_src)
         end
-        finished[] = true
         try
             wait(watcher)
         catch
@@ -404,11 +373,9 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
     try
         for resp in rest
             Base.@cancel_check
-            (isopen(http) && !_client_gone(http)) || break
+            isopen(http) || break
             _write_ollama_chunk(http, resp)
         end
-    catch err
-        (_is_cancellation(err) || _client_disconnected(err)) || rethrow()
     finally
         if chunks isa Channel
             try
@@ -422,7 +389,10 @@ end
 
 function _write_ollama_chunk(http, resp)
     write(http, JSON.json(resp) * "\n")
-    flush(http.stream)
+    try
+        flush(http.stream)
+    catch
+    end
     return nothing
 end
 
@@ -522,8 +492,6 @@ function _handle_openai_chat(service::NodeService, http, body::AbstractString)
     options = Dict{String,Any}()
     temp = get(data, "temperature", nothing)
     temp === nothing || (options["temperature"] = temp)
-    effort = get(data, "reasoning_effort", nothing)
-    effort === nothing || (options["reasoning_effort"] = effort)
     max_tokens = get(data, "max_completion_tokens",
                      get(data, "max_tokens", nothing))
     if max_tokens isa Number && max_tokens <= 1
@@ -585,10 +553,7 @@ function _openai_models(service::NodeService)
                 created = 0,
                 owned_by = m.backend === :local ? "flootyhub" : "flootycompute",
                 meta = entry === nothing ? nothing :
-                       (n_ctx = FlootyHub.model_context_window(entry),
-                        max_tokens = FlootyHub.model_max_tokens(entry),
-                        reasoning = lowercase(String(get(FlootyHub.model_defaults(entry),
-                                                         "reasoning_effort", "off"))) != "off"),
+                       (n_ctx = FlootyHub.model_context_window(entry),),
             )
         end for m in node_models(service)
     ]
@@ -744,8 +709,7 @@ function handle_node_http(service::NodeService, http)
             entry = isempty(bare) ? nothing : FlootyHub.model_entry(bare)
             n_ctx = entry === nothing ? 0 : FlootyHub.model_context_window(entry)
             return _send_json(http, 200, (
-                default_generation_settings = (n_ctx = n_ctx,
-                    max_tokens = entry === nothing ? 0 : FlootyHub.model_max_tokens(entry)),
+                default_generation_settings = (n_ctx = n_ctx,),
                 chat_template = "",
                 build_info = "flootyhub",
             ))
