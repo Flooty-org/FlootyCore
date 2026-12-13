@@ -327,13 +327,23 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
     # with tool calls also needs no finish_reason here (the terminal one does).
     finish_reason = resp.done ?
                     (has_tools ? "tool_calls" : something(resp.finish_reason, "stop")) : nothing
-    payload = (
-        id = id,
-        object = "chat.completion.chunk",
-        created = created,
-        model = String(model),
-        choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
+    payload = Dict{String,Any}(
+        "id" => id,
+        "object" => "chat.completion.chunk",
+        "created" => created,
+        "model" => String(model),
+        "choices" => [Dict{String,Any}(
+            "index" => 0, "delta" => delta, "finish_reason" => finish_reason)],
     )
+    if finish_reason !== nothing &&
+       (resp.prompt_eval_count !== nothing || resp.eval_count !== nothing)
+        payload["usage"] = Dict{String,Any}(
+            "prompt_tokens" => something(resp.prompt_eval_count, 0),
+            "completion_tokens" => something(resp.eval_count, 0),
+            "total_tokens" => something(resp.prompt_eval_count, 0) +
+                              something(resp.eval_count, 0),
+        )
+    end
     if wlock === nothing
         write(http, "data: " * JSON.json(payload) * "\n\n")
         flush(http.stream)   # errors propagate: dead peer = disconnect signal
