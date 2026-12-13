@@ -388,6 +388,18 @@ function _stream_openai(http, chunks, model::AbstractString;
     HTTP.setheader(http, "Connection" => "keep-alive")
     HTTP.setheader(http, "Access-Control-Allow-Origin" => "*")
     HTTP.startwrite(http)
+    # Bound writes to a dead/slow peer so a stuck flush cannot hang forever.
+    try
+        raw_sock = _raw_socket(http)
+        if raw_sock !== nothing
+            tv = zeros(UInt8, 16)
+            GC.@preserve tv unsafe_store!(Ptr{Int64}(pointer(tv)), Int64(30), 1)
+            GC.@preserve tv ccall(:setsockopt, Cint,
+                                  (Cint, Cint, Cint, Ptr{Cvoid}, Cuint),
+                                  Base.fd(raw_sock), 1, 21, tv, 16)
+        end
+    catch
+    end
     id = "chatcmpl-" * string(uuid4())
     created = round(Int, time())
     saw_finish = false
@@ -422,14 +434,16 @@ function _stream_openai(http, chunks, model::AbstractString;
                     cancel_it = true
                     break
                 elseif status == :hup
-                    probe_ok = try
-                        lock(write_lock) do
+                    probe_ok = false
+                    if timedwait(() -> trylock(write_lock), 1.0) == :ok
+                        try
                             write(http, ": ping\n\n")
                             flush(http.stream)
+                            probe_ok = true
+                        catch
+                            probe_ok = false
                         end
-                        true
-                    catch
-                        false
+                        unlock(write_lock)
                     end
                     cancel_it = !probe_ok
                     break
@@ -477,10 +491,8 @@ function _stream_openai(http, chunks, model::AbstractString;
         finished[] = true
         ccall(:close, Cint, (Cint,), wake_w_fd)
         ccall(:close, Cint, (Cint,), wake_r_fd)
-        try
-            wait(watcher)
-        catch
-        end
+        # Bounded: never let a stuck watcher thread hold the handler open.
+        timedwait(() -> istaskdone(watcher), 2.0)
         if chunks isa Channel
             try
                 close(chunks)
