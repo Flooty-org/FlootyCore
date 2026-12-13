@@ -5,6 +5,16 @@ HTTP surface of the headless node. Flooty and other clients use this instead
 of starting providers or reaching FlootyHub/FlootyCompute directly.
 """
 
+"Raw TCP socket behind an HTTP stream (nothing when unavailable)."
+function _raw_socket(http)
+    try
+        raw = HTTP.Connections.getrawstream(http.stream)
+        return HTTP.IOExtras.tcpsocket(raw)
+    catch
+        return nothing
+    end
+end
+
 """
     _client_gone(http) -> Bool
 
@@ -338,12 +348,25 @@ function _stream_openai(http, chunks, model::AbstractString;
     # cancels the scoped token, which unwinds every token-aware Channel/wait
     # down to the model generation (and closes upstream streams in finally).
     finished = Ref(false)
+    # Event-driven watcher: block in wait_readnb until the socket becomes
+    # readable/EOF instead of polling. No polling loop in the hot path.
     watcher = @async begin
-        while !finished[] && isopen(http) && !_client_gone(http)
-            sleep(0.05)
-        end
-        if !finished[] && cancel_src !== nothing
-            Base.cancel!(cancel_src)
+        sock = _raw_socket(http)
+        try
+            while !finished[] && isopen(http)
+                if sock === nothing
+                    sleep(0.05)
+                    continue
+                end
+                Base.wait_readnb(sock, 1)
+                _client_gone(http) && break
+            end
+        catch err
+            err isa Base.CancellationRequest || rethrow()
+        finally
+            if !finished[] && cancel_src !== nothing
+                Base.cancel!(cancel_src)
+            end
         end
         return nothing
     end
