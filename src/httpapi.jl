@@ -52,6 +52,35 @@ function _client_gone(http)
     end
 end
 
+"Socket peer state: :err (reset), :hup (FIN readable), or :none."
+function _socket_status(http)
+    try
+        sock = _raw_socket(http)
+        sock === nothing && return :none
+        pfd = Vector{UInt8}(undef, 8)
+        GC.@preserve pfd unsafe_store!(Ptr{RawFD}(pointer(pfd)), Base.fd(sock), 1)
+        unsafe_store!(Ptr{Int16}(pointer(pfd) + 4), Int16(0x1), 1)
+        unsafe_store!(Ptr{Int16}(pointer(pfd) + 6), Int16(0), 1)
+        n = GC.@preserve pfd ccall(:poll, Cint, (Ptr{Cvoid}, Culong, Cint), pfd, 1, 0)
+        n <= 0 && return :none
+        revents = unsafe_load(Ptr{Int16}(pointer(pfd) + 6))
+        (revents & 0x08) != 0 && return :err
+        (revents & 0x10) != 0 && return :hup
+        if (revents & 0x01) != 0
+            buf = Vector{UInt8}(undef, 1)
+            m = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
+                      Base.fd(sock), buf, 1, 0x02 | 0x40)
+            m == 0 && return :hup
+            if m < 0 && !(Base.Libc.errno() in (11, 4))
+                return :err
+            end
+        end
+        return :none
+    catch
+        return :none
+    end
+end
+
 function _client_disconnected(err)
     err isa Base.IOError || err isa Base.SystemError || return false
     message = sprint(showerror, err)
@@ -276,7 +305,7 @@ function _openai_response(resp::FlootyStreams.ChatResponse, model::AbstractStrin
 end
 
 function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractString,
-                             created::Int)
+                             created::Int; lock=nothing)
     msg = resp.message
     delta = Dict{String,Any}("role" => msg.role)
     msg.content === nothing || (delta["content"] = msg.content)
@@ -305,8 +334,15 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
         model = String(model),
         choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
     )
-    write(http, "data: " * JSON.json(payload) * "\n\n")
-    flush(http.stream)   # errors propagate: dead peer = disconnect signal
+    if lock === nothing
+        write(http, "data: " * JSON.json(payload) * "\n\n")
+        flush(http.stream)   # errors propagate: dead peer = disconnect signal
+    else
+        lock(lock) do
+            write(http, "data: " * JSON.json(payload) * "\n\n")
+            flush(http.stream)
+        end
+    end
     return finish_reason !== nothing
 end
 
@@ -344,47 +380,78 @@ function _stream_openai(http, chunks, model::AbstractString;
     HTTP.startwrite(http)
     id = "chatcmpl-" * string(uuid4())
     created = round(Int, time())
-    # Julian cancellation: a lightweight task watches the client socket and
-    # cancels the scoped token, which unwinds every token-aware Channel/wait
-    # down to the model generation (and closes upstream streams in finally).
+    saw_finish = false
+    write_lock = ReentrantLock()
+    # Event-driven watcher: block until the socket is readable, then
+    # distinguish reset (cancel now) from FIN/half-close (probe with an SSE
+    # comment under the write lock; only a failed probe proves full close).
     finished = Ref(false)
-    # Event-driven watcher: block in wait_readnb until the socket becomes
-    # readable/EOF instead of polling. No polling loop in the hot path.
     watcher = @async begin
         sock = _raw_socket(http)
-        try
-            while !finished[] && isopen(http)
-                if sock === nothing
-                    sleep(0.05)
-                    continue
+        cancel_it = false
+        function watch_loop()
+            try
+                while !finished[] && isopen(http)
+                    sock === nothing && break
+                    Base.wait_readnb(sock, 1)
+                    status = _socket_status(http)
+                    if status == :err
+                        cancel_it = true
+                        break
+                    elseif status == :hup
+                        probe_ok = try
+                            lock(write_lock) do
+                                write(http, ": ping\n\n")
+                                flush(http.stream)
+                            end
+                            true
+                        catch
+                            false
+                        end
+                        cancel_it = !probe_ok
+                        break
+                    end
                 end
-                Base.wait_readnb(sock, 1)
-                _client_gone(http) && break
+            catch err
+                if err isa Base.CancellationRequest || _client_disconnected(err)
+                    cancel_it = true
+                else
+                    rethrow()
+                end
             end
-        catch err
-            err isa Base.CancellationRequest || rethrow()
-        finally
-            if !finished[] && cancel_src !== nothing
-                Base.cancel!(cancel_src)
+            return nothing
+        end
+        # Run under the request token so the finally-cancel below wakes a
+        # watcher blocked in wait_readnb at normal completion.
+        if cancel_src === nothing
+            watch_loop()
+        else
+            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(cancel_src)) do
+                watch_loop()
             end
+        end
+        if cancel_it && !finished[] && cancel_src !== nothing
+            Base.cancel!(cancel_src)
         end
         return nothing
     end
-    saw_finish = false
     try
         if first !== nothing
-            saw_finish |= _write_openai_chunk(http, first, model, id, created)
+            saw_finish |= _write_openai_chunk(http, first, model, id, created; lock = write_lock)
         end
         rest = Iterators.rest(chunks, state)
         try
             for resp in rest
-                (isopen(http) && !_client_gone(http)) || break
-                saw_finish |= _write_openai_chunk(http, resp, model, id, created)
+                saw_finish |= _write_openai_chunk(http, resp, model, id, created; lock = write_lock)
             end
         catch err
             # Client cancellation unwinds the bridge as CancellationRequest;
             # that is a normal disconnect, not a request failure.
-            (_is_cancellation(err) || _client_disconnected(err)) || rethrow()
+            if _is_cancellation(err) || _client_disconnected(err)
+                cancel_src === nothing || Base.cancel!(cancel_src)
+            else
+                rethrow()
+            end
         end
         if isopen(http)
             # Some upstream streams never set done=true; emit a terminal chunk so
@@ -398,7 +465,7 @@ function _stream_openai(http, chunks, model::AbstractString;
         # closes the Hub stream. On normal completion the token stays alive,
         # otherwise HTTP pooled-connection monitor tasks inheriting it die
         # with unhandled CancellationRequest errors.
-        if cancel_src !== nothing && (!saw_finish || _client_gone(http))
+        if cancel_src !== nothing
             Base.cancel!(cancel_src)
         end
         finished[] = true
@@ -427,7 +494,6 @@ function _stream_ollama(http, chunks; first=nothing, state=nothing)
     try
         for resp in rest
             Base.@cancel_check
-            (isopen(http) && !_client_gone(http)) || break
             _write_ollama_chunk(http, resp)
         end
     catch err
