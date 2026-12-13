@@ -386,48 +386,44 @@ function _stream_openai(http, chunks, model::AbstractString;
     # distinguish reset (cancel now) from FIN/half-close (probe with an SSE
     # comment under the write lock; only a failed probe proves full close).
     finished = Ref(false)
-    watcher = @async begin
+    # Event-driven watcher on a dedicated thread: block in poll() on
+    # [client-socket, self-pipe]. Wakes instantly on peer close/reset and
+    # on stream completion (self-pipe). No polling loop, no read stealing
+    # (poll only reports readiness; HTTP.jl keeps sole ownership of reads).
+    wake_fds = Int32[-1, -1]
+    ccall(:pipe, Cint, (Ptr{Int32},), wake_fds) == 0 || error("pipe() failed")
+    wake_r_fd, wake_w_fd = wake_fds[1], wake_fds[2]
+    watcher = Threads.@spawn begin
         sock = _raw_socket(http)
         cancel_it = false
-        function watch_loop()
-            try
-                while !finished[] && isopen(http)
-                    sock === nothing && break
-                    Base.wait_readnb(sock, 1)
-                    status = _socket_status(http)
-                    if status == :err
-                        cancel_it = true
-                        break
-                    elseif status == :hup
-                        probe_ok = try
-                            lock(write_lock) do
-                                write(http, ": ping\n\n")
-                                flush(http.stream)
-                            end
-                            true
-                        catch
-                            false
-                        end
-                        cancel_it = !probe_ok
-                        break
-                    end
-                end
-            catch err
-                if err isa Base.CancellationRequest || _client_disconnected(err)
+        if sock !== nothing
+            pfd = Vector{UInt8}(undef, 16)
+            GC.@preserve pfd unsafe_store!(Ptr{RawFD}(pointer(pfd)), Base.fd(sock), 1)
+            unsafe_store!(Ptr{Int16}(pointer(pfd) + 4), Int16(0x1), 1)
+            GC.@preserve pfd unsafe_store!(Ptr{Int32}(pointer(pfd) + 8), wake_r_fd, 1)
+            unsafe_store!(Ptr{Int16}(pointer(pfd) + 12), Int16(0x1), 1)
+            while !finished[] && isopen(http)
+                n = GC.@preserve pfd ccall(:poll, Cint, (Ptr{Cvoid}, Culong, Cint), pfd, 2, -1)
+                n < 0 && (Base.Libc.errno() == 4 && continue; break)
+                wake_rev = unsafe_load(Ptr{Int16}(pointer(pfd) + 14))
+                wake_rev != 0 && break
+                status = _socket_status(http)
+                if status == :err
                     cancel_it = true
-                else
-                    rethrow()
+                    break
+                elseif status == :hup
+                    probe_ok = try
+                        lock(write_lock) do
+                            write(http, ": ping\n\n")
+                            flush(http.stream)
+                        end
+                        true
+                    catch
+                        false
+                    end
+                    cancel_it = !probe_ok
+                    break
                 end
-            end
-            return nothing
-        end
-        # Run under the request token so the finally-cancel below wakes a
-        # watcher blocked in wait_readnb at normal completion.
-        if cancel_src === nothing
-            watch_loop()
-        else
-            Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(cancel_src)) do
-                watch_loop()
             end
         end
         if cancel_it && !finished[] && cancel_src !== nothing
@@ -469,6 +465,8 @@ function _stream_openai(http, chunks, model::AbstractString;
             Base.cancel!(cancel_src)
         end
         finished[] = true
+        ccall(:close, Cint, (Cint,), wake_w_fd)
+        ccall(:close, Cint, (Cint,), wake_r_fd)
         try
             wait(watcher)
         catch
