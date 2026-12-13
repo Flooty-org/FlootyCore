@@ -305,7 +305,7 @@ function _openai_response(resp::FlootyStreams.ChatResponse, model::AbstractStrin
 end
 
 function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractString,
-                             created::Int; lock=nothing)
+                             created::Int; wlock=nothing)
     msg = resp.message
     delta = Dict{String,Any}("role" => msg.role)
     msg.content === nothing || (delta["content"] = msg.content)
@@ -334,11 +334,11 @@ function _write_openai_chunk(http, resp, model::AbstractString, id::AbstractStri
         model = String(model),
         choices = [(index = 0, delta = delta, finish_reason = finish_reason)],
     )
-    if lock === nothing
+    if wlock === nothing
         write(http, "data: " * JSON.json(payload) * "\n\n")
         flush(http.stream)   # errors propagate: dead peer = disconnect signal
     else
-        lock(lock) do
+        lock(wlock) do
             write(http, "data: " * JSON.json(payload) * "\n\n")
             flush(http.stream)
         end
@@ -433,12 +433,12 @@ function _stream_openai(http, chunks, model::AbstractString;
     end
     try
         if first !== nothing
-            saw_finish |= _write_openai_chunk(http, first, model, id, created; lock = write_lock)
+            saw_finish |= _write_openai_chunk(http, first, model, id, created; wlock = write_lock)
         end
         rest = Iterators.rest(chunks, state)
         try
             for resp in rest
-                saw_finish |= _write_openai_chunk(http, resp, model, id, created; lock = write_lock)
+                saw_finish |= _write_openai_chunk(http, resp, model, id, created; wlock = write_lock)
             end
         catch err
             # Client cancellation unwinds the bridge as CancellationRequest;
