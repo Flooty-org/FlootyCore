@@ -57,9 +57,12 @@ end
 
 const GLOBAL_NODE_SERVICE = Ref{Union{NodeService,Nothing}}(nothing)
 const PEER_SNAPSHOT = IdDict{Any,Vector{NamedTuple}}()
+const PEER_SNAPSHOT_AT = IdDict{Any,Float64}()
 const PEER_TASK = IdDict{Any,Task}()
 const MODEL_SNAPSHOT = IdDict{Any,Vector{Any}}()
+const MODEL_SNAPSHOT_AT = IdDict{Any,Float64}()
 const MODEL_TASK = IdDict{Any,Task}()
+const _SNAPSHOT_TTL_S = 30.0
 
 function _cached_peers(service::NodeService)
     compute = service.compute
@@ -68,16 +71,27 @@ function _cached_peers(service::NodeService)
     if task !== nothing && istaskdone(task)
         try
             PEER_SNAPSHOT[service] = fetch(task)
+            PEER_SNAPSHOT_AT[service] = time()
         catch
         end
         Base.delete!(PEER_TASK, service)
         task = nothing
     end
     if task === nothing
-        PEER_TASK[service] = Threads.@spawn try
-            FlootyStreams.discover_peers(compute)
-        catch
-            NamedTuple[]
+        # TTL-gated respawn: without this, every status call after a
+        # completed refresh launches a fresh discovery (blocking FFI on
+        # whichever thread the scheduler picks — measured on main).
+        stale = !haskey(PEER_SNAPSHOT, service) ||
+                (time() - get(PEER_SNAPSHOT_AT, service, 0.0) > _SNAPSHOT_TTL_S)
+        if stale
+            PEER_TASK[service] = Threads.@spawn try
+                while Threads.threadid() == 1
+                    sleep(0.001)
+                end
+                FlootyStreams.discover_peers(compute)
+            catch
+                NamedTuple[]
+            end
         end
     end
     return get(PEER_SNAPSHOT, service, NamedTuple[])
@@ -88,16 +102,24 @@ function _cached_node_models(service::NodeService)
     if task !== nothing && istaskdone(task)
         try
             MODEL_SNAPSHOT[service] = fetch(task)
+            MODEL_SNAPSHOT_AT[service] = time()
         catch
         end
         Base.delete!(MODEL_TASK, service)
         task = nothing
     end
     if task === nothing
-        MODEL_TASK[service] = Threads.@spawn try
-            node_models(service)
-        catch
-            Any[]
+        stale = !haskey(MODEL_SNAPSHOT, service) ||
+                (time() - get(MODEL_SNAPSHOT_AT, service, 0.0) > _SNAPSHOT_TTL_S)
+        if stale
+            MODEL_TASK[service] = Threads.@spawn try
+                while Threads.threadid() == 1
+                    sleep(0.001)
+                end
+                node_models(service)
+            catch
+                Any[]
+            end
         end
     end
     return get(MODEL_SNAPSHOT, service, Any[])
